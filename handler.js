@@ -1,0 +1,333 @@
+// handler.js — request handler reutilizable del keyserver.
+// Lo usan server.js (local, con http.createServer) y api/index.js (Vercel
+// serverless). Solo módulos built-in de Node.js (crypto + fetch global).
+// Datos en Supabase (PostgREST): tablas keys, devices, reports (RLS activado,
+// el servidor usa service_role, que elude RLS).
+// Secretos por variables de entorno (SUPABASE_URL, SUPABASE_SERVICE_KEY,
+// AES_KEY hex, ADMIN_SECRET); en local caen a secrets.json (0600). En Vercel
+// no existe secrets.json: el read falla y se ignora, mandan las env vars.
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+
+const DIR = __dirname;
+const SECRETS_FILE = path.join(DIR, "secrets.json");
+
+let secrets = {};
+try {
+  secrets = JSON.parse(fs.readFileSync(SECRETS_FILE, "utf8"));
+} catch {
+  // En Render no hay secrets.json: todo viene por env vars.
+}
+
+const SUPABASE_URL = (process.env.SUPABASE_URL || secrets.supabaseUrl || "").replace(/\/$/, "");
+const SUPABASE_KEY =
+  process.env.SUPABASE_SERVICE_KEY ||
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  secrets.supabaseServiceKey ||
+  "";
+const AES_KEY = Buffer.from(process.env.AES_KEY || secrets.aesKey || "", "hex");
+const ADMIN_SECRET = process.env.ADMIN_SECRET || secrets.adminSecret || "";
+
+if (!SUPABASE_URL || !SUPABASE_KEY) {
+  throw new Error("Falta SUPABASE_URL o SUPABASE_SERVICE_KEY (env) / supabaseUrl/supabaseServiceKey (secrets.json)");
+}
+if (AES_KEY.length !== 32) {
+  throw new Error("Falta AES_KEY (hex 64 chars) o aesKey en secrets.json");
+}
+if (!ADMIN_SECRET) {
+  throw new Error("Falta ADMIN_SECRET (env) / adminSecret (secrets.json)");
+}
+
+function nowSec() {
+  return Math.floor(Date.now() / 1000);
+}
+
+// ---- Cliente mínimo PostgREST (Supabase REST) ----
+async function sb(method, table, query, body, extraHeaders = {}) {
+  const url = `${SUPABASE_URL}/rest/v1/${table}${query || ""}`;
+  const res = await fetch(url, {
+    method,
+    headers: {
+      apikey: SUPABASE_KEY,
+      Authorization: `Bearer ${SUPABASE_KEY}`,
+      "Content-Type": "application/json",
+      ...extraHeaders,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const err = new Error(`supabase ${method} ${table}${query || ""} -> HTTP ${res.status}: ${String(text).slice(0, 200)}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+// ---- Acceso a datos (filas Supabase) ----
+async function getKeyRow(key) {
+  const rows = await sb("GET", "keys", `?key=eq.${encodeURIComponent(key)}&select=*&limit=1`);
+  return rows && rows[0] ? rows[0] : null;
+}
+
+async function getDeviceRow(deviceId) {
+  const rows = await sb("GET", "devices", `?device_id=eq.${encodeURIComponent(deviceId)}&select=*&limit=1`);
+  return rows && rows[0] ? rows[0] : null;
+}
+
+// Crea el device si no existe; si existe, aplica el parche (conserva first_seen).
+async function upsertDevice(deviceId, patch) {
+  const prev = await getDeviceRow(deviceId);
+  const now = nowSec();
+  if (prev) {
+    await sb("PATCH", "devices", `?device_id=eq.${encodeURIComponent(deviceId)}`, {
+      ...patch,
+      last_seen: now,
+    });
+    return { ...prev, ...patch, last_seen: now };
+  }
+  const row = {
+    device_id: deviceId,
+    banned: false,
+    reason: null,
+    first_seen: now,
+    last_seen: now,
+    ...patch,
+  };
+  await sb("POST", "devices", "", row);
+  return row;
+}
+
+// ---- Formato legacy (igual que con data.json) para /api/admin/list ----
+function keyToLegacy(r) {
+  return { active: r.active, expires: r.expires, deviceId: r.device_id ?? null, banned: r.banned, created: r.created_at };
+}
+function deviceToLegacy(r) {
+  return { banned: r.banned, reason: r.reason ?? null, firstSeen: r.first_seen };
+}
+function reportToLegacy(r) {
+  return { ts: r.created_at, deviceId: r.device_id ?? null, reason: r.reason, details: r.details ?? null };
+}
+
+// ---- AES-256-GCM envelope ----
+// Body: {"iv":"<base64 12B>","ct":"<base64>","tag":"<base64 16B>"}
+// Plaintext: JSON string. AAD vacío.
+function decryptEnvelope(body) {
+  const env = JSON.parse(body);
+  const iv = Buffer.from(env.iv, "base64");
+  const ct = Buffer.from(env.ct, "base64");
+  const tag = Buffer.from(env.tag, "base64");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", AES_KEY, iv);
+  decipher.setAuthTag(tag);
+  const plain = Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+  return JSON.parse(plain);
+}
+
+function encryptEnvelope(obj) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", AES_KEY, iv);
+  const ct = Buffer.concat([
+    cipher.update(JSON.stringify(obj), "utf8"),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    iv: iv.toString("base64"),
+    ct: ct.toString("base64"),
+    tag: tag.toString("base64"),
+  });
+}
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { "Content-Type": "application/json" });
+  res.end(body);
+}
+
+function sendEncrypted(res, code, obj) {
+  res.writeHead(code, { "Content-Type": "application/json" });
+  res.end(encryptEnvelope(obj));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+const KEY_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // sin 0/O/1/I
+function randomKey() {
+  let k = "";
+  const bytes = crypto.randomBytes(10);
+  for (let i = 0; i < 10; i++) k += KEY_CHARS[bytes[i] % KEY_CHARS.length];
+  return k;
+}
+
+const AUTO_BAN_REASONS = new Set(["tamper", "root", "frida", "emulator", "termux"]);
+
+async function handler(req, res) {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    let p = url.pathname;
+    // Fallback por si el rewrite de Vercel pasa la URL reescrita
+    // (/api/index?__path=<ruta original>) en vez de la original.
+    if (p === "/api/index" && url.searchParams.has("__path")) {
+      p = "/" + url.searchParams.get("__path");
+    }
+
+    // GET /health en claro
+    if (req.method === "GET" && p === "/health") {
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method !== "POST") {
+      return sendJson(res, 404, { error: "not_found" });
+    }
+
+    const raw = await readBody(req);
+
+    // Todos los demás endpoints usan el sobre cifrado
+    let payload;
+    try {
+      payload = decryptEnvelope(raw);
+    } catch {
+      return sendJson(res, 400, { error: "bad_ciphertext" });
+    }
+    if (!payload || typeof payload !== "object") {
+      return sendJson(res, 400, { error: "bad_ciphertext" });
+    }
+
+    // ---- /api/verify ----
+    if (p === "/api/verify") {
+      const { key, deviceId } = payload;
+      const k = await getKeyRow(key);
+      if (!k) return sendEncrypted(res, 200, { ok: false, reason: "unknown_key" });
+      if (k.active !== true) return sendEncrypted(res, 200, { ok: false, reason: "inactive" });
+      if (k.banned === true) return sendEncrypted(res, 200, { ok: false, reason: "banned" });
+      if (k.expires <= nowSec()) return sendEncrypted(res, 200, { ok: false, reason: "expired" });
+      const dev = await getDeviceRow(deviceId);
+      if (dev && dev.banned === true) return sendEncrypted(res, 200, { ok: false, reason: "device_banned" });
+      if (k.device_id === null || k.device_id === undefined) {
+        await sb("PATCH", "keys", `?key=eq.${encodeURIComponent(key)}`, { device_id: deviceId });
+        return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "activated" });
+      }
+      if (k.device_id !== deviceId) return sendEncrypted(res, 200, { ok: false, reason: "device_mismatch" });
+      return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "ok" });
+    }
+
+    // ---- /api/report ----
+    if (p === "/api/report") {
+      const { deviceId, reason, details } = payload;
+      await sb("POST", "reports", "", {
+        device_id: deviceId,
+        reason,
+        details: details || null,
+        created_at: nowSec(),
+      });
+      if (AUTO_BAN_REASONS.has(reason)) {
+        await upsertDevice(deviceId, { banned: true, reason });
+      }
+      return sendEncrypted(res, 200, { received: true });
+    }
+
+    // ---- /api/admin/* ----
+    if (p.startsWith("/api/admin/")) {
+      if (payload.adminSecret !== ADMIN_SECRET) {
+        return sendEncrypted(res, 200, { error: "unauthorized" });
+      }
+
+      if (p === "/api/admin/create") {
+        const days = typeof payload.days === "number" && payload.days > 0 ? payload.days : 30;
+        const t = nowSec();
+        // key opcional: solo para sembrar una key concreta (p. ej. la de prueba).
+        // Sin key se genera una aleatoria como siempre.
+        if (payload.key !== undefined && payload.key !== null) {
+          const wanted = String(payload.key);
+          if (!/^[A-Z2-9]{10}$/.test(wanted)) {
+            return sendEncrypted(res, 200, { error: "bad_key" });
+          }
+          if (await getKeyRow(wanted)) {
+            return sendEncrypted(res, 200, { error: "key_exists" });
+          }
+          await sb("POST", "keys", "", {
+            key: wanted,
+            active: true,
+            expires: t + days * 86400,
+            device_id: null,
+            banned: false,
+            created_at: t,
+          });
+          return sendEncrypted(res, 200, { key: wanted });
+        }
+        let key;
+        do {
+          key = randomKey();
+        } while (await getKeyRow(key));
+        await sb("POST", "keys", "", {
+          key,
+          active: true,
+          expires: t + days * 86400,
+          device_id: null,
+          banned: false,
+          created_at: t,
+        });
+        return sendEncrypted(res, 200, { key });
+      }
+
+      if (p === "/api/admin/list") {
+        const [keyRows, deviceRows, reportRows] = await Promise.all([
+          sb("GET", "keys", "?select=*&limit=10000"),
+          sb("GET", "devices", "?select=*&limit=10000"),
+          sb("GET", "reports", "?select=*&order=id.asc&limit=10000"),
+        ]);
+        const keys = {};
+        for (const r of keyRows || []) keys[r.key] = keyToLegacy(r);
+        const devices = {};
+        for (const r of deviceRows || []) devices[r.device_id] = deviceToLegacy(r);
+        const reports = (reportRows || []).map(reportToLegacy);
+        return sendEncrypted(res, 200, { keys, devices, reports });
+      }
+
+      if (p === "/api/admin/ban" || p === "/api/admin/unban") {
+        const { deviceId } = payload;
+        const banned = p === "/api/admin/ban";
+        const prev = await getDeviceRow(deviceId);
+        await upsertDevice(deviceId, { banned, reason: prev ? prev.reason : null });
+        return sendEncrypted(res, 200, { ok: true });
+      }
+
+      if (p === "/api/admin/set-active") {
+        const { key, active } = payload;
+        if (!(await getKeyRow(key))) return sendEncrypted(res, 200, { error: "unknown_key" });
+        await sb("PATCH", "keys", `?key=eq.${encodeURIComponent(key)}`, { active: active === true });
+        return sendEncrypted(res, 200, { ok: true });
+      }
+
+      if (p === "/api/admin/delete-key") {
+        const { key } = payload;
+        if (!(await getKeyRow(key))) return sendEncrypted(res, 200, { error: "unknown_key" });
+        await sb("DELETE", "keys", `?key=eq.${encodeURIComponent(key)}`);
+        return sendEncrypted(res, 200, { ok: true });
+      }
+
+      return sendJson(res, 404, { error: "not_found" });
+    }
+
+    return sendJson(res, 404, { error: "not_found" });
+  } catch (e) {
+    console.error(e);
+    return sendJson(res, 500, { error: "internal" });
+  }
+}
+
+module.exports = handler;
