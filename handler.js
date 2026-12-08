@@ -105,6 +105,25 @@ async function upsertDevice(deviceId, patch) {
   return row;
 }
 
+// Config del servidor (canal de WhatsApp, kill de actualización, ...).
+// Caché en memoria de 60 s; si Supabase falla, devuelve {} y el verify sigue.
+let configCache = null;
+let configCacheAt = 0;
+async function getConfig() {
+  const now = Date.now();
+  if (configCache && now - configCacheAt < 60000) return configCache;
+  try {
+    const rows = await sb("GET", "config", "?select=*");
+    const cfg = {};
+    for (const r of rows || []) cfg[r.key] = r.value;
+    configCache = cfg;
+    configCacheAt = now;
+    return cfg;
+  } catch {
+    return configCache || {};
+  }
+}
+
 // ---- Formato legacy (igual que con data.json) para /api/admin/list ----
 function keyToLegacy(r) {
   return { active: r.active, expires: r.expires, deviceId: r.device_id ?? null, banned: r.banned, created: r.created_at, maxDevices: r.max_devices ?? 1 };
@@ -226,12 +245,32 @@ async function handler(req, res) {
           // best-effort: p. ej. columna name aún no existe en Supabase
         }
       }
+      // Datos para la pantalla de bienvenida + kill de actualización.
+      // TODO lo decide el servidor: la app solo muestra lo que viene aquí.
+      const cfg = await getConfig();
+      const appVersion = typeof payload.appVersion === "number" && payload.appVersion >= 0 ? Math.floor(payload.appVersion) : 1;
+      const minAppVersion = parseInt(cfg.min_app_version || "1", 10) || 1;
+      const extra = {
+        deviceName:
+          typeof deviceName === "string" && deviceName.length > 0
+            ? deviceName
+            : dev && typeof dev.name === "string" && dev.name.length > 0
+              ? dev.name
+              : deviceId,
+        remainingSec: Math.max(0, k.expires - nowSec()),
+        channelUrl: cfg.channel_url || "https://whatsapp.com/channel/0029VbA21LMGU3BRRBuHt80k",
+        update: {
+          required: appVersion < minAppVersion,
+          updateUrl: cfg.update_url || "",
+          latestVersion: cfg.latest_version || "1",
+        },
+      };
       // Keys multi-device (max_devices > 1): los amarres viven en key_devices.
       const maxDev = typeof k.max_devices === "number" && k.max_devices > 1 ? Math.floor(k.max_devices) : 1;
       if (maxDev > 1) {
         const rows = await sb("GET", "key_devices", `?key=eq.${encodeURIComponent(key)}&select=device_id`);
         const bound = (rows || []).map((r) => r.device_id);
-        if (bound.includes(deviceId)) return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "ok" });
+        if (bound.includes(deviceId)) return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "ok", ...extra });
         if (bound.length >= maxDev) return sendEncrypted(res, 200, { ok: false, reason: "device_mismatch" });
         const first = bound.length === 0;
         try {
@@ -245,14 +284,14 @@ async function handler(req, res) {
         if (first) {
           await sb("PATCH", "keys", `?key=eq.${encodeURIComponent(key)}`, { device_id: deviceId });
         }
-        return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: first ? "activated" : "ok" });
+        return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: first ? "activated" : "ok", ...extra });
       }
       if (k.device_id === null || k.device_id === undefined) {
         await sb("PATCH", "keys", `?key=eq.${encodeURIComponent(key)}`, { device_id: deviceId });
-        return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "activated" });
+        return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "activated", ...extra });
       }
       if (k.device_id !== deviceId) return sendEncrypted(res, 200, { ok: false, reason: "device_mismatch" });
-      return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "ok" });
+      return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "ok", ...extra });
     }
 
     // ---- /api/report ----
@@ -363,6 +402,34 @@ async function handler(req, res) {
         if (!(await getKeyRow(key))) return sendEncrypted(res, 200, { error: "unknown_key" });
         await sb("DELETE", "key_devices", `?key=eq.${encodeURIComponent(key)}`);
         await sb("DELETE", "keys", `?key=eq.${encodeURIComponent(key)}`);
+        return sendEncrypted(res, 200, { ok: true });
+      }
+
+      // Config del servidor (canal de WhatsApp, kill de actualización, ...).
+      if (p === "/api/admin/set-config") {
+        const { key: ck, value } = payload;
+        if (typeof ck !== "string" || ck.length === 0 || typeof value !== "string") {
+          return sendEncrypted(res, 200, { error: "bad_config" });
+        }
+        await sb("POST", "config", "", { key: ck, value }, { Prefer: "resolution=merge-duplicates" });
+        configCacheAt = 0;
+        return sendEncrypted(res, 200, { ok: true });
+      }
+
+      if (p === "/api/admin/get-config") {
+        const rows = await sb("GET", "config", "?select=*");
+        const cfg = {};
+        for (const r of rows || []) cfg[r.key] = r.value;
+        return sendEncrypted(res, 200, { config: cfg });
+      }
+
+      if (p === "/api/admin/delete-config") {
+        const { key: ck } = payload;
+        if (typeof ck !== "string" || ck.length === 0) {
+          return sendEncrypted(res, 200, { error: "bad_config" });
+        }
+        await sb("DELETE", "config", `?key=eq.${encodeURIComponent(ck)}`);
+        configCacheAt = 0;
         return sendEncrypted(res, 200, { ok: true });
       }
 

@@ -140,6 +140,27 @@ function check(name, cond, detail) {
   const vm5 = await call("/api/verify", { key: keyM, deviceId: "TEST-MULTI-1" });
   check("multi-device: verify tras delete -> unknown_key", vm5.body.ok === false && vm5.body.reason === "unknown_key", vm5.body);
 
+  // 13. Config + verify con datos de bienvenida y kill de actualización
+  const sc = await call("/api/admin/set-config", { adminSecret: ADMIN, key: "test_dummy", value: "x1" });
+  check("set-config ok", sc.body.ok === true, sc.body);
+  const gc = await call("/api/admin/get-config", { adminSecret: ADMIN });
+  check("get-config trae test_dummy", gc.body.config && gc.body.config.test_dummy === "x1", gc.body.config);
+  const dc = await call("/api/admin/delete-config", { adminSecret: ADMIN, key: "test_dummy" });
+  check("delete-config ok", dc.body.ok === true, dc.body);
+  const gc2 = await call("/api/admin/get-config", { adminSecret: ADMIN });
+  check("get-config ya no trae test_dummy", gc2.body.config && !("test_dummy" in gc2.body.config), gc2.body.config);
+  const c5 = await call("/api/admin/create", { adminSecret: ADMIN, days: 1 });
+  const key5 = c5.body.key;
+  const v9 = await call("/api/verify", { key: key5, deviceId: "TEST-WELCOME-1", deviceName: "Cel de Prueba", appVersion: 1 });
+  check("verify trae channelUrl del servidor", typeof v9.body.channelUrl === "string" && v9.body.channelUrl.indexOf("whatsapp.com/channel/") !== -1, v9.body.channelUrl);
+  check("verify trae deviceName", v9.body.deviceName === "Cel de Prueba", v9.body.deviceName);
+  check("verify trae remainingSec", typeof v9.body.remainingSec === "number" && v9.body.remainingSec > 0, v9.body.remainingSec);
+  check("verify appVersion actual -> update no requerido", v9.body.update && v9.body.update.required === false, v9.body.update);
+  const v10 = await call("/api/verify", { key: key5, deviceId: "TEST-WELCOME-1", appVersion: 0 });
+  check("verify appVersion vieja -> update requerido", v10.body.ok === true && v10.body.update && v10.body.update.required === true, v10.body.update);
+  const del5 = await call("/api/admin/delete-key", { adminSecret: ADMIN, key: key5 });
+  check("welcome: delete key de prueba ok", del5.body.ok === true, del5.body);
+
   console.log(`\nResultado: ${pass} PASS, ${fail} FAIL`);
   process.exit(fail ? 1 : 0);
 })();

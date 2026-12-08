@@ -43,5 +43,13 @@ grant all on public.keys to service_role;
 grant all on public.devices to service_role;
 grant all on public.reports to service_role;
 grant all on public.key_devices to service_role;
+-- Config del servidor (canal de WhatsApp, kill de actualización, ...).
+-- La app V1 lee estos valores en cada verify; nada de eso vive en el APK.
+create table if not exists public.config (
+  key text primary key,
+  value text not null
+);
+alter table public.config enable row level security;
+grant all on public.config to service_role;
 -- La key de prueba FPQ4ALEA6B NO se siembra aquí: se crea vía /api/admin/create
 -- con key explícita (ver seed.js) para que quede con 30 días frescos.
