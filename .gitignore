@@ -1,0 +1,6 @@
+secrets.json
+data.json
+node_modules/
+cloudflared
+logs/
+*.log

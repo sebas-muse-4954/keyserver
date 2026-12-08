@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: keyserver
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Secretos: se ponen en el dashboard de Render (sync: false = no van en el repo).
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: AES_KEY
+        sync: false
+      - key: ADMIN_SECRET
+        sync: false

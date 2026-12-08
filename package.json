@@ -1,0 +1,1 @@
+{"description":"Servidor de verificación de keys para Xuper TV / Green Play (AES-256-GCM, solo built-ins de Node)","engines":{"node":">=18"},"main":"server.js","name":"keyserver","scripts":{"start":"node server.js"},"version":"1.0.0"}
