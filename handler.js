@@ -110,7 +110,7 @@ function keyToLegacy(r) {
   return { active: r.active, expires: r.expires, deviceId: r.device_id ?? null, banned: r.banned, created: r.created_at };
 }
 function deviceToLegacy(r) {
-  return { banned: r.banned, reason: r.reason ?? null, firstSeen: r.first_seen };
+  return { banned: r.banned, reason: r.reason ?? null, firstSeen: r.first_seen, name: r.name ?? null };
 }
 function reportToLegacy(r) {
   return { ts: r.created_at, deviceId: r.device_id ?? null, reason: r.reason, details: r.details ?? null };
@@ -209,7 +209,7 @@ async function handler(req, res) {
 
     // ---- /api/verify ----
     if (p === "/api/verify") {
-      const { key, deviceId } = payload;
+      const { key, deviceId, deviceName } = payload;
       const k = await getKeyRow(key);
       if (!k) return sendEncrypted(res, 200, { ok: false, reason: "unknown_key" });
       if (k.active !== true) return sendEncrypted(res, 200, { ok: false, reason: "inactive" });
@@ -217,6 +217,15 @@ async function handler(req, res) {
       if (k.expires <= nowSec()) return sendEncrypted(res, 200, { ok: false, reason: "expired" });
       const dev = await getDeviceRow(deviceId);
       if (dev && dev.banned === true) return sendEncrypted(res, 200, { ok: false, reason: "device_banned" });
+      // Nombre del dispositivo (best-effort): nunca debe tumbar el verify.
+      // Solo crea fila si viene deviceName.
+      if (typeof deviceName === "string" && deviceName.length > 0) {
+        try {
+          await upsertDevice(deviceId, { name: deviceName });
+        } catch {
+          // best-effort: p. ej. columna name aún no existe en Supabase
+        }
+      }
       if (k.device_id === null || k.device_id === undefined) {
         await sb("PATCH", "keys", `?key=eq.${encodeURIComponent(key)}`, { device_id: deviceId });
         return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "activated" });
@@ -227,15 +236,27 @@ async function handler(req, res) {
 
     // ---- /api/report ----
     if (p === "/api/report") {
-      const { deviceId, reason, details } = payload;
+      const { deviceId, reason, details, deviceName } = payload;
       await sb("POST", "reports", "", {
         device_id: deviceId,
         reason,
         details: details || null,
         created_at: nowSec(),
       });
+      const hasName = typeof deviceName === "string" && deviceName.length > 0;
       if (AUTO_BAN_REASONS.has(reason)) {
-        await upsertDevice(deviceId, { banned: true, reason });
+        // Best-effort: el nombre no altera banned/reason.
+        try {
+          await upsertDevice(deviceId, hasName ? { banned: true, reason, name: deviceName } : { banned: true, reason });
+        } catch {
+          await upsertDevice(deviceId, { banned: true, reason });
+        }
+      } else if (hasName) {
+        try {
+          await upsertDevice(deviceId, { name: deviceName });
+        } catch {
+          // best-effort: p. ej. columna name aún no existe en Supabase
+        }
       }
       return sendEncrypted(res, 200, { received: true });
     }

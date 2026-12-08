@@ -28,6 +28,7 @@ create table if not exists public.reports (
 alter table public.keys enable row level security;
 alter table public.devices enable row level security;
 alter table public.reports enable row level security;
+alter table public.devices add column if not exists name text;
 grant all on public.keys to service_role;
 grant all on public.devices to service_role;
 grant all on public.reports to service_role;
