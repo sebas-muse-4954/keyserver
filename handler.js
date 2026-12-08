@@ -107,7 +107,7 @@ async function upsertDevice(deviceId, patch) {
 
 // ---- Formato legacy (igual que con data.json) para /api/admin/list ----
 function keyToLegacy(r) {
-  return { active: r.active, expires: r.expires, deviceId: r.device_id ?? null, banned: r.banned, created: r.created_at };
+  return { active: r.active, expires: r.expires, deviceId: r.device_id ?? null, banned: r.banned, created: r.created_at, maxDevices: r.max_devices ?? 1 };
 }
 function deviceToLegacy(r) {
   return { banned: r.banned, reason: r.reason ?? null, firstSeen: r.first_seen, name: r.name ?? null };
@@ -226,6 +226,27 @@ async function handler(req, res) {
           // best-effort: p. ej. columna name aún no existe en Supabase
         }
       }
+      // Keys multi-device (max_devices > 1): los amarres viven en key_devices.
+      const maxDev = typeof k.max_devices === "number" && k.max_devices > 1 ? Math.floor(k.max_devices) : 1;
+      if (maxDev > 1) {
+        const rows = await sb("GET", "key_devices", `?key=eq.${encodeURIComponent(key)}&select=device_id`);
+        const bound = (rows || []).map((r) => r.device_id);
+        if (bound.includes(deviceId)) return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "ok" });
+        if (bound.length >= maxDev) return sendEncrypted(res, 200, { ok: false, reason: "device_mismatch" });
+        const first = bound.length === 0;
+        try {
+          await sb("POST", "key_devices", "", { key, device_id: deviceId, bound_at: nowSec() });
+        } catch {
+          // Carrera con otro device: re-leer y decidir por membresía.
+          const rows2 = await sb("GET", "key_devices", `?key=eq.${encodeURIComponent(key)}&select=device_id`);
+          const bound2 = (rows2 || []).map((r) => r.device_id);
+          if (!bound2.includes(deviceId)) return sendEncrypted(res, 200, { ok: false, reason: "device_mismatch" });
+        }
+        if (first) {
+          await sb("PATCH", "keys", `?key=eq.${encodeURIComponent(key)}`, { device_id: deviceId });
+        }
+        return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: first ? "activated" : "ok" });
+      }
       if (k.device_id === null || k.device_id === undefined) {
         await sb("PATCH", "keys", `?key=eq.${encodeURIComponent(key)}`, { device_id: deviceId });
         return sendEncrypted(res, 200, { ok: true, expires: k.expires, reason: "activated" });
@@ -269,6 +290,7 @@ async function handler(req, res) {
 
       if (p === "/api/admin/create") {
         const days = typeof payload.days === "number" && payload.days > 0 ? payload.days : 30;
+        const maxDev = typeof payload.maxDevices === "number" && payload.maxDevices >= 1 && payload.maxDevices <= 999 ? Math.floor(payload.maxDevices) : 1;
         const t = nowSec();
         // key opcional: solo para sembrar una key concreta (p. ej. la de prueba).
         // Sin key se genera una aleatoria como siempre.
@@ -287,6 +309,7 @@ async function handler(req, res) {
             device_id: null,
             banned: false,
             created_at: t,
+            max_devices: maxDev,
           });
           return sendEncrypted(res, 200, { key: wanted });
         }
@@ -301,6 +324,7 @@ async function handler(req, res) {
           device_id: null,
           banned: false,
           created_at: t,
+          max_devices: maxDev,
         });
         return sendEncrypted(res, 200, { key });
       }
@@ -337,6 +361,7 @@ async function handler(req, res) {
       if (p === "/api/admin/delete-key") {
         const { key } = payload;
         if (!(await getKeyRow(key))) return sendEncrypted(res, 200, { error: "unknown_key" });
+        await sb("DELETE", "key_devices", `?key=eq.${encodeURIComponent(key)}`);
         await sb("DELETE", "keys", `?key=eq.${encodeURIComponent(key)}`);
         return sendEncrypted(res, 200, { ok: true });
       }

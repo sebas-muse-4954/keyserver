@@ -29,8 +29,19 @@ alter table public.keys enable row level security;
 alter table public.devices enable row level security;
 alter table public.reports enable row level security;
 alter table public.devices add column if not exists name text;
+-- Keys multi-device: max_devices (1 = comportamiento de siempre) y la tabla
+-- de amarres key_devices (un device por fila; keys.device_id guarda el primero).
+alter table public.keys add column if not exists max_devices int not null default 1;
+create table if not exists public.key_devices (
+  key text not null,
+  device_id text not null,
+  bound_at bigint not null,
+  primary key (key, device_id)
+);
+alter table public.key_devices enable row level security;
 grant all on public.keys to service_role;
 grant all on public.devices to service_role;
 grant all on public.reports to service_role;
+grant all on public.key_devices to service_role;
 -- La key de prueba FPQ4ALEA6B NO se siembra aquí: se crea vía /api/admin/create
 -- con key explícita (ver seed.js) para que quede con 30 días frescos.

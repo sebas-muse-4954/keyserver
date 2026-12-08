@@ -121,6 +121,25 @@ function check(name, cond, detail) {
   const delBad = await call("/api/admin/delete-key", { adminSecret: "0000", key: key4 });
   check("delete-key secret malo -> unauthorized", delBad.body.error === "unauthorized", delBad.body);
 
+  // 12. Key multi-device (maxDevices 3): 3 devices entran, el 4o -> device_mismatch; delete limpia
+  const cm = await call("/api/admin/create", { adminSecret: ADMIN, days: 1, maxDevices: 3 });
+  const keyM = cm.body.key;
+  check("multi-device: key creada", typeof keyM === "string" && keyM.length === 10, cm.body);
+  const vm1 = await call("/api/verify", { key: keyM, deviceId: "TEST-MULTI-1" });
+  check("multi-device: 1er device -> activated", vm1.body.ok === true && vm1.body.reason === "activated", vm1.body);
+  const vm2 = await call("/api/verify", { key: keyM, deviceId: "TEST-MULTI-2" });
+  check("multi-device: 2o device -> ok", vm2.body.ok === true && vm2.body.reason === "ok", vm2.body);
+  const vm3 = await call("/api/verify", { key: keyM, deviceId: "TEST-MULTI-3" });
+  check("multi-device: 3er device -> ok", vm3.body.ok === true && vm3.body.reason === "ok", vm3.body);
+  const vm4 = await call("/api/verify", { key: keyM, deviceId: "TEST-MULTI-4" });
+  check("multi-device: 4o device -> device_mismatch", vm4.body.ok === false && vm4.body.reason === "device_mismatch", vm4.body);
+  const vm1b = await call("/api/verify", { key: keyM, deviceId: "TEST-MULTI-1" });
+  check("multi-device: 1er device sigue -> ok", vm1b.body.ok === true && vm1b.body.reason === "ok", vm1b.body);
+  const delM = await call("/api/admin/delete-key", { adminSecret: ADMIN, key: keyM });
+  check("multi-device: delete ok", delM.body.ok === true, delM.body);
+  const vm5 = await call("/api/verify", { key: keyM, deviceId: "TEST-MULTI-1" });
+  check("multi-device: verify tras delete -> unknown_key", vm5.body.ok === false && vm5.body.reason === "unknown_key", vm5.body);
+
   console.log(`\nResultado: ${pass} PASS, ${fail} FAIL`);
   process.exit(fail ? 1 : 0);
 })();
