@@ -115,7 +115,11 @@ async function getConfig() {
   try {
     const rows = await sb("GET", "config", "?select=*");
     const cfg = {};
-    for (const r of rows || []) cfg[r.key] = r.value;
+    for (const r of rows || []) {
+      // Las filas v3dev:* son el registro de instalaciones V3, no config.
+      if (typeof r.key === "string" && r.key.startsWith("v3dev:")) continue;
+      cfg[r.key] = r.value;
+    }
     configCache = cfg;
     configCacheAt = now;
     return cfg;
@@ -324,12 +328,15 @@ async function handler(req, res) {
     // ---- /api/v3/config ----
     // V3 (Green Play sin KEY): la app pide su config al abrir por el canal
     // cifrado. Todo lo decide el servidor: anuncio en pantalla (prender/
-    // apagar + texto), canales (WhatsApp/Telegram), kill/caducidad de la
-    // V3 (independiente del min_app_version de la V1/V2) y ban del
-    // dispositivo. Registra el dispositivo (last_seen + nombre) para que
-    // se vean los usuarios V3. No crea ni toca keys.
+    // apagar + texto), popup de Telegram al abrir (prender/apagar + texto),
+    // canales (WhatsApp/Telegram), kill/caducidad de la V3 (independiente
+    // del min_app_version de la V1/V2) y ban del dispositivo. Registra el
+    // dispositivo (last_seen) y la instalación V3 (registro v3dev:* en la
+    // tabla config: versión, primera y última vez, nombre) para contar
+    // cuántas personas tienen la V3 instalada. No crea ni toca keys.
     // Config (tabla config): announcement_enabled "1"/"0",
-    // announcement_text, telegram_url, channel_url, update_url,
+    // announcement_text, telegram_popup_enabled "1"/"0" (default prendido),
+    // telegram_popup_text, telegram_url, channel_url, update_url,
     // latest_version_v3, min_app_version_v3 (default 3), v3_kill "1"/"0".
     if (p === "/api/v3/config") {
       const { deviceId, deviceName } = payload;
@@ -350,6 +357,31 @@ async function handler(req, res) {
         // best-effort: p. ej. columna name aún no existe en Supabase
         try { await upsertDevice(deviceId, {}); } catch {}
       }
+      // Registro de instalación V3 (best-effort): una fila v3dev:<deviceId>
+      // en config con {v, first, last, name}. first se conserva entre
+      // aperturas; last se actualiza. Conteo: /api/admin/v3-count.
+      try {
+        const regKey = "v3dev:" + deviceId;
+        const prevRows = await sb("GET", "config", `?key=eq.${encodeURIComponent(regKey)}&select=*&limit=1`);
+        let first = nowSec();
+        let prevName = "";
+        if (prevRows && prevRows[0]) {
+          try {
+            const prev = JSON.parse(prevRows[0].value);
+            if (typeof prev.first === "number" && prev.first > 0) first = prev.first;
+            if (typeof prev.name === "string") prevName = prev.name;
+          } catch {}
+        }
+        const reg = {
+          v: appVersion,
+          first,
+          last: nowSec(),
+          name: typeof deviceName === "string" && deviceName.length > 0 ? deviceName : prevName,
+        };
+        await sb("POST", "config", "", { key: regKey, value: JSON.stringify(reg) }, { Prefer: "resolution=merge-duplicates" });
+      } catch {
+        // best-effort: el conteo nunca tumba la config
+      }
       return sendEncrypted(res, 200, {
         ok: true,
         banned,
@@ -362,6 +394,10 @@ async function handler(req, res) {
               : deviceId,
         channelUrl: cfg.channel_url || "https://whatsapp.com/channel/0029VbA21LMGU3BRRBuHt80k",
         telegramUrl: cfg.telegram_url || "https://t.me/+q3P4TmAXLa83YWIx",
+        telegramPopup: {
+          enabled: cfg.telegram_popup_enabled !== "0",
+          text: cfg.telegram_popup_text || "",
+        },
         announcement: {
           enabled: cfg.announcement_enabled === "1",
           text: cfg.announcement_text || "",
@@ -472,8 +508,39 @@ async function handler(req, res) {
       if (p === "/api/admin/get-config") {
         const rows = await sb("GET", "config", "?select=*");
         const cfg = {};
-        for (const r of rows || []) cfg[r.key] = r.value;
+        for (const r of rows || []) {
+          if (typeof r.key === "string" && r.key.startsWith("v3dev:")) continue;
+          cfg[r.key] = r.value;
+        }
         return sendEncrypted(res, 200, { config: cfg });
+      }
+
+      // Conteo de instalaciones V3: dispositivos únicos que han abierto
+      // la V3 (registro v3dev:* que escribe /api/v3/config). Devuelve el
+      // total, activos en 7 días y la lista (deviceId, nombre, versión,
+      // primera y última vez, en epoch segundos).
+      if (p === "/api/admin/v3-count") {
+        const rows = await sb("GET", "config", "?key=like.v3dev:*&select=*&limit=10000");
+        const now = nowSec();
+        const devices = [];
+        for (const r of rows || []) {
+          let reg = {};
+          try { reg = JSON.parse(r.value); } catch {}
+          devices.push({
+            deviceId: String(r.key).slice("v3dev:".length),
+            name: typeof reg.name === "string" ? reg.name : "",
+            version: typeof reg.v === "number" ? reg.v : null,
+            first: typeof reg.first === "number" ? reg.first : null,
+            last: typeof reg.last === "number" ? reg.last : null,
+          });
+        }
+        devices.sort((a, b) => (b.last || 0) - (a.last || 0));
+        return sendEncrypted(res, 200, {
+          ok: true,
+          installs: devices.length,
+          active7d: devices.filter((d) => d.last && now - d.last <= 7 * 86400).length,
+          devices,
+        });
       }
 
       if (p === "/api/admin/delete-config") {
