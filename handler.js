@@ -321,6 +321,59 @@ async function handler(req, res) {
       return sendEncrypted(res, 200, { received: true });
     }
 
+    // ---- /api/v3/config ----
+    // V3 (Green Play sin KEY): la app pide su config al abrir por el canal
+    // cifrado. Todo lo decide el servidor: anuncio en pantalla (prender/
+    // apagar + texto), canales (WhatsApp/Telegram), kill/caducidad de la
+    // V3 (independiente del min_app_version de la V1/V2) y ban del
+    // dispositivo. Registra el dispositivo (last_seen + nombre) para que
+    // se vean los usuarios V3. No crea ni toca keys.
+    // Config (tabla config): announcement_enabled "1"/"0",
+    // announcement_text, telegram_url, channel_url, update_url,
+    // latest_version_v3, min_app_version_v3 (default 3), v3_kill "1"/"0".
+    if (p === "/api/v3/config") {
+      const { deviceId, deviceName } = payload;
+      if (typeof deviceId !== "string" || deviceId.length === 0) {
+        return sendEncrypted(res, 200, { ok: false, reason: "bad_device" });
+      }
+      const dev = await getDeviceRow(deviceId);
+      const cfg = await getConfig();
+      const appVersion = typeof payload.appVersion === "number" && payload.appVersion >= 0 ? Math.floor(payload.appVersion) : 3;
+      const minV3 = parseInt(cfg.min_app_version_v3 || "3", 10) || 3;
+      const banned = !!(dev && dev.banned === true);
+      // Registro del dispositivo (best-effort): nunca tumba la config.
+      try {
+        const patch = {};
+        if (typeof deviceName === "string" && deviceName.length > 0) patch.name = deviceName;
+        await upsertDevice(deviceId, patch);
+      } catch {
+        // best-effort: p. ej. columna name aún no existe en Supabase
+        try { await upsertDevice(deviceId, {}); } catch {}
+      }
+      return sendEncrypted(res, 200, {
+        ok: true,
+        banned,
+        reason: banned ? "device_banned" : "ok",
+        deviceName:
+          typeof deviceName === "string" && deviceName.length > 0
+            ? deviceName
+            : dev && typeof dev.name === "string" && dev.name.length > 0
+              ? dev.name
+              : deviceId,
+        channelUrl: cfg.channel_url || "https://whatsapp.com/channel/0029VbA21LMGU3BRRBuHt80k",
+        telegramUrl: cfg.telegram_url || "https://t.me/+q3P4TmAXLa83YWIx",
+        announcement: {
+          enabled: cfg.announcement_enabled === "1",
+          text: cfg.announcement_text || "",
+        },
+        update: {
+          required: cfg.v3_kill === "1" || appVersion < minV3,
+          updateUrl: cfg.update_url || "",
+          latestVersion: cfg.latest_version_v3 || cfg.latest_version || "3",
+        },
+      });
+    }
+
     // ---- /api/admin/* ----
     if (p.startsWith("/api/admin/")) {
       if (payload.adminSecret !== ADMIN_SECRET) {
