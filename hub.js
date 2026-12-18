@@ -1,7 +1,8 @@
 // hub.js — VEXEL APPS: catálogo de APKs (bots de WhatsApp, juegos locales
 // y juegos en línea) con seguridad desde el servidor. Autor: BUENO.
 //   GET  /hub/health  -> {ok, service:"vexel-apps"}
-//   GET  /hub/catalog -> {ok, apps:[...]}  (vacío por ahora: nada publicado aún)
+//   GET  /hub/catalog -> {ok, plan, apps:[...], counts:{free,vip}}
+//                        (bots de ejemplo Próximamente; juegos vacíos)
 //   POST /hub/publish -> valida y guarda PENDIENTE de revisión, nunca publica
 //                        directo. Nada de secretos en respuestas ni logs.
 //   GET  /hub/control -> control remoto de la app (kill / versión mínima /
@@ -41,7 +42,33 @@ const SUPABASE_KEY =
 const CATEGORIES = ["bots", "local", "online"];
 const MAX_PENDING = 100;
 
-const SEED = []; // Catálogo vacío por ahora: todavía no se mete nada.
+// Bots de ejemplo (v12): se ven en la sesión Bots marcados
+// "Próximamente", sin descarga. Cuando se metan bots reales se
+// cambia este catálogo (o hub_catalog en Supabase) sin tocar el APK.
+// Cada entrada lleva platform (whatsapp|telegram) y plan (free|vip);
+// los contadores de la app salen de aquí.
+const SEED = [
+  { id: "bot-wa-free-1", name: "Bot WhatsApp FREE 1", category: "bots",
+    platform: "whatsapp", plan: "free", version: "1.0", author: "VEXEL APPS",
+    description: "Bot de WhatsApp gratis de ejemplo. Todavía no está disponible.",
+    downloadUrl: "", icon: "🤖", note: "Próximamente" },
+  { id: "bot-wa-free-2", name: "Bot WhatsApp FREE 2", category: "bots",
+    platform: "whatsapp", plan: "free", version: "1.0", author: "VEXEL APPS",
+    description: "Otro bot de WhatsApp gratis de ejemplo. Todavía no está disponible.",
+    downloadUrl: "", icon: "🤖", note: "Próximamente" },
+  { id: "bot-tg-free-1", name: "Bot Telegram FREE 1", category: "bots",
+    platform: "telegram", plan: "free", version: "1.0", author: "VEXEL APPS",
+    description: "Bot de Telegram gratis de ejemplo. Todavía no está disponible.",
+    downloadUrl: "", icon: "🤖", note: "Próximamente" },
+  { id: "bot-wa-vip-1", name: "Bot WhatsApp VIP 1", category: "bots",
+    platform: "whatsapp", plan: "vip", version: "1.0", author: "VEXEL APPS",
+    description: "Bot de WhatsApp de paga de ejemplo. Todavía no está disponible.",
+    downloadUrl: "", icon: "👑", note: "Próximamente" },
+  { id: "bot-tg-vip-1", name: "Bot Telegram VIP 1", category: "bots",
+    platform: "telegram", plan: "vip", version: "1.0", author: "VEXEL APPS",
+    description: "Bot de Telegram de paga de ejemplo. Todavía no está disponible.",
+    downloadUrl: "", icon: "👑", note: "Próximamente" },
+];
 
 // Rate limit en memoria por IP (serverless: best-effort).
 const hits = new Map();
@@ -589,15 +616,16 @@ function cleanApp(a) {
     size: typeof a.size === "number" && a.size >= 0 ? Math.floor(a.size) : 0,
     downloadUrl,
     icon: str(a.icon, 8) || (category === "bots" ? "🤖" : category === "local" ? "🎮" : "🌐"),
+    platform: a.platform === "telegram" ? "telegram" : a.platform === "whatsapp" ? "whatsapp" : "",
+    plan: a.plan === "vip" ? "vip" : "free",
     ...(a.note ? { note: str(a.note, 80) } : {}),
   };
 }
 
 async function handleCatalog(plan) {
-  // Por ahora el catálogo va vacío a propósito (decisión de BUENO):
-  // no se muestra nada hasta que se abra el catálogo (CATALOG_OPEN=true).
-  const CATALOG_OPEN = false;
-  if (!CATALOG_OPEN) return { code: 200, body: { ok: true, plan: plan === "vip" ? "vip" : "free", apps: [] } };
+  // v12: catálogo abierto solo con bots (ejemplo Próximamente en
+  // SEED + aprobados de hub_catalog). Juegos siguen vacíos hasta
+  // que se metan entradas local/online.
   let approved = [];
   const raw = await configGet("hub_catalog");
   if (raw) {
@@ -607,8 +635,16 @@ async function handleCatalog(plan) {
     } catch {}
   }
   const seen = new Set(SEED.map((a) => a.id));
-  const apps = [...SEED, ...approved.filter((a) => !seen.has(a.id))];
-  return { code: 200, body: { ok: true, plan: plan === "vip" ? "vip" : "free", apps } };
+  const apps = [...SEED.map(cleanApp).filter(Boolean),
+    ...approved.filter((a) => !seen.has(a.id))];
+  const bots = apps.filter((a) => a.category === "bots");
+  const counts = {
+    free: bots.filter((a) => a.plan !== "vip").length,
+    vip: bots.filter((a) => a.plan === "vip").length,
+    whatsapp: bots.filter((a) => a.platform === "whatsapp").length,
+    telegram: bots.filter((a) => a.platform === "telegram").length,
+  };
+  return { code: 200, body: { ok: true, plan: plan === "vip" ? "vip" : "free", apps, counts } };
 }
 
 async function handlePublish(payload, ip) {
@@ -718,7 +754,8 @@ async function hubHandler(req, res, p) {
     return true;
   }
   if (req.method === "GET" && p === "/hub/control") {
-    if (rateLimited("ctl:" + ip, 60)) {
+    // La app revisa cada ~10 s (muerte en tiempo real): límite amplio.
+    if (rateLimited("ctl:" + ip, 600)) {
       sendJson(res, 429, { ok: false, error: "rate_limited" });
       return true;
     }
