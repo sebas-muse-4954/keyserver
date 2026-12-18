@@ -9,6 +9,10 @@
 //   POST /hub/admin/control -> cambia el control; exige header
 //                        x-admin-secret. Así se mata o se actualiza la app
 //                        desde el servidor sin tocar el APK.
+//   POST /hub/session -> {versionCode, sig}: valida firma del APK y el
+//                        control, devuelve token corto firmado (HMAC).
+//   GET  /hub/catalog exige header x-hub-token válido: sin firma buena
+//                        el servidor no entrega contenido.
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -98,7 +102,7 @@ const ADMIN_SECRET = process.env.ADMIN_SECRET || secrets.adminSecret || "";
 const CONTROL_DEFAULTS = {
   kill: false,
   minVersion: 1,
-  latestVersion: 5,
+  latestVersion: 7,
   updateUrl: "",
   title: "Nueva versión",
   message: "Hay una nueva versión de VEXEL APPS. Descárgala para seguir.",
@@ -150,6 +154,69 @@ function adminOk(req) {
   const b = Buffer.from(ADMIN_SECRET);
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+// ---- Sesión con firma del APK (blindaje v7) ----
+// SHA-256 del certificado con el que se firma VEXEL APPS. Es un hash
+// público del certificado, no un secreto: cualquiera puede verlo en el
+// APK. Su chiste es que un APK modificado y refirmado con otra llave
+// trae otra firma y el servidor no le entrega contenido.
+const EXPECTED_SIG =
+  "83a882b087fd1f71a75d4c8905177367c311373226a0565e85699e256c99de00";
+const TOKEN_TTL_MS = 10 * 60 * 1000;
+
+function sigOk(sig) {
+  const given = String(sig || "").toLowerCase().replace(/[^0-9a-f]/g, "");
+  if (given.length !== EXPECTED_SIG.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(EXPECTED_SIG));
+}
+
+const b64url = (buf) =>
+  Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+function makeToken(versionCode) {
+  const exp = Date.now() + TOKEN_TTL_MS;
+  const payload = b64url(JSON.stringify({ v: versionCode, exp }));
+  const mac = b64url(
+    crypto.createHmac("sha256", ADMIN_SECRET).update("hub-session." + payload).digest()
+  );
+  return { token: payload + "." + mac, exp };
+}
+
+function tokenOk(token) {
+  if (!ADMIN_SECRET || typeof token !== "string") return false;
+  const parts = token.split(".");
+  if (parts.length !== 2) return false;
+  const expected = b64url(
+    crypto.createHmac("sha256", ADMIN_SECRET).update("hub-session." + parts[0]).digest()
+  );
+  const a = Buffer.from(parts[1]);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const data = JSON.parse(
+      Buffer.from(parts[0].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")
+    );
+    return Number.isInteger(data.v) && data.v >= 1 && typeof data.exp === "number" && data.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+// Sesión: solo con la firma correcta y sin kill/versión vieja.
+async function handleSession(payload) {
+  const versionCode = payload ? payload.versionCode : null;
+  if (!Number.isInteger(versionCode) || versionCode < 1 || versionCode > 100000)
+    return { code: 400, body: { ok: false, error: "bad_version" } };
+  if (!sigOk(payload.sig))
+    return { code: 403, body: { ok: false, error: "bad_signature" } };
+  if (!ADMIN_SECRET)
+    return { code: 503, body: { ok: false, error: "storage_unavailable" } };
+  const control = await readControl();
+  if (control.kill || versionCode < control.minVersion)
+    return { code: 403, body: { ok: false, error: "blocked", ...control } };
+  const { token, exp } = makeToken(versionCode);
+  return { code: 200, body: { ok: true, token, exp } };
 }
 
 // Actualización parcial del control con validación estricta.
@@ -310,7 +377,28 @@ async function hubHandler(req, res, p) {
       sendJson(res, 429, { ok: false, error: "rate_limited" });
       return true;
     }
+    // El contenido solo sale con token de sesión (firma válida).
+    if (!tokenOk(req.headers["x-hub-token"])) {
+      sendJson(res, 401, { ok: false, error: "unauthorized" });
+      return true;
+    }
     const { code, body } = await handleCatalog();
+    sendJson(res, code, body);
+    return true;
+  }
+  if (req.method === "POST" && p === "/hub/session") {
+    if (rateLimited("ses:" + ip, 30)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json" });
+      return true;
+    }
+    const { code, body } = await handleSession(payload || {});
     sendJson(res, code, body);
     return true;
   }
@@ -367,4 +455,4 @@ async function hubHandler(req, res, p) {
   return true;
 }
 
-module.exports = { hubHandler, handleCatalog, handlePublish, SEED, CATEGORIES };
+module.exports = { hubHandler, handleCatalog, handlePublish, handleSession, tokenOk, SEED, CATEGORIES };
