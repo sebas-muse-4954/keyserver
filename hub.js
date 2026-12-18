@@ -186,13 +186,31 @@ async function readControl() {
   }
 }
 
-function adminOk(req) {
-  if (!ADMIN_SECRET) return false;
+// Autorización admin: acepta el secreto interno del servidor o la
+// clave de administrador elegida por el dueño, guardada SOLO como
+// hash scrypt con sal en Supabase config hub_admin_key_hash
+// ({salt, hash}); nunca en claro en código, repo ni logs.
+async function adminOk(req) {
   const given = String(req.headers["x-admin-secret"] || "");
-  const a = Buffer.from(given);
-  const b = Buffer.from(ADMIN_SECRET);
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  if (!given || given.length > 256) return false;
+  if (ADMIN_SECRET) {
+    const a = Buffer.from(given);
+    const b = Buffer.from(ADMIN_SECRET);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  }
+  try {
+    const raw = await configGet("hub_admin_key_hash");
+    if (!raw) return false;
+    const saved = JSON.parse(raw);
+    if (!saved || typeof saved.salt !== "string" || typeof saved.hash !== "string")
+      return false;
+    const calc = crypto.scryptSync(given, saved.salt, 32).toString("hex");
+    const a = Buffer.from(calc);
+    const b = Buffer.from(saved.hash);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
 }
 
 // ---- Sesión con firma del APK (blindaje v7) ----
@@ -866,7 +884,7 @@ async function hubHandler(req, res, p, searchParams) {
       sendJson(res, 429, { ok: false, error: "rate_limited" });
       return true;
     }
-    if (!adminOk(req)) {
+    if (!(await adminOk(req))) {
       sendJson(res, 401, { ok: false, error: "unauthorized" });
       return true;
     }
@@ -911,7 +929,7 @@ async function hubHandler(req, res, p, searchParams) {
       sendJson(res, 429, { ok: false, error: "rate_limited" });
       return true;
     }
-    if (!adminOk(req)) {
+    if (!(await adminOk(req))) {
       sendJson(res, 401, { ok: false, error: "unauthorized" });
       return true;
     }
@@ -960,7 +978,7 @@ async function hubHandler(req, res, p, searchParams) {
       sendJson(res, 429, { ok: false, error: "rate_limited" });
       return true;
     }
-    if (!adminOk(req)) {
+    if (!(await adminOk(req))) {
       sendJson(res, 401, { ok: false, error: "unauthorized" });
       return true;
     }
