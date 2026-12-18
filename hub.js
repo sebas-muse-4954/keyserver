@@ -4,6 +4,11 @@
 //   GET  /hub/catalog -> {ok, apps:[...]}  (vacío por ahora: nada publicado aún)
 //   POST /hub/publish -> valida y guarda PENDIENTE de revisión, nunca publica
 //                        directo. Nada de secretos en respuestas ni logs.
+//   GET  /hub/control -> control remoto de la app (kill / versión mínima /
+//                        actualización). Público, sin secretos.
+//   POST /hub/admin/control -> cambia el control; exige header
+//                        x-admin-secret. Así se mata o se actualiza la app
+//                        desde el servidor sin tocar el APK.
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -86,6 +91,105 @@ async function configSet(key, value) {
 
 const str = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 const hasHtml = (s) => /[<>]/.test(s) || /javascript:|data:|vbscript:/i.test(s);
+
+// ---- Control remoto de VEXEL APPS (kill / actualización) ----
+const ADMIN_SECRET = process.env.ADMIN_SECRET || secrets.adminSecret || "";
+
+const CONTROL_DEFAULTS = {
+  kill: false,
+  minVersion: 1,
+  latestVersion: 5,
+  updateUrl: "",
+  title: "Nueva versión",
+  message: "Hay una nueva versión de VEXEL APPS. Descárgala para seguir.",
+};
+
+function validHttpsUrl(u) {
+  if (!u.startsWith("https://") || u.length < 12 || u.length > 500) return false;
+  if (hasHtml(u)) return false;
+  try {
+    const parsed = new URL(u);
+    return parsed.protocol === "https:" && parsed.hostname.includes(".");
+  } catch {
+    return false;
+  }
+}
+
+// Limpia un control guardado: cualquier valor raro cae al default seguro.
+function cleanControl(raw) {
+  const c = raw && typeof raw === "object" ? raw : {};
+  const intOr = (v, def) =>
+    Number.isInteger(v) && v >= 1 && v <= 100000 ? v : def;
+  const updateUrl = typeof c.updateUrl === "string" ? c.updateUrl.trim() : "";
+  const title = str(c.title, 80);
+  const message = str(c.message, 300);
+  return {
+    kill: c.kill === true,
+    minVersion: intOr(c.minVersion, CONTROL_DEFAULTS.minVersion),
+    latestVersion: intOr(c.latestVersion, CONTROL_DEFAULTS.latestVersion),
+    updateUrl: updateUrl === "" || validHttpsUrl(updateUrl) ? updateUrl : "",
+    title: title && !hasHtml(title) ? title : CONTROL_DEFAULTS.title,
+    message: message && !hasHtml(message) ? message : CONTROL_DEFAULTS.message,
+  };
+}
+
+async function readControl() {
+  const raw = await configGet("hub_control");
+  if (!raw) return { ...CONTROL_DEFAULTS };
+  try {
+    return cleanControl(JSON.parse(raw));
+  } catch {
+    return { ...CONTROL_DEFAULTS };
+  }
+}
+
+function adminOk(req) {
+  if (!ADMIN_SECRET) return false;
+  const given = String(req.headers["x-admin-secret"] || "");
+  const a = Buffer.from(given);
+  const b = Buffer.from(ADMIN_SECRET);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Actualización parcial del control con validación estricta.
+async function handleAdminControl(payload) {
+  const bad = (error, message) => ({ code: 400, body: { ok: false, error, message } });
+  const next = await readControl();
+  if ("kill" in payload) {
+    if (typeof payload.kill !== "boolean") return bad("bad_kill", "kill debe ser true o false.");
+    next.kill = payload.kill;
+  }
+  for (const field of ["minVersion", "latestVersion"]) {
+    if (field in payload) {
+      const v = payload[field];
+      if (!Number.isInteger(v) || v < 1 || v > 100000)
+        return bad("bad_version", field + " debe ser un entero mayor o igual a 1.");
+      next[field] = v;
+    }
+  }
+  if ("updateUrl" in payload) {
+    if (typeof payload.updateUrl !== "string") return bad("bad_url", "updateUrl debe ser texto.");
+    const u = payload.updateUrl.trim();
+    if (u !== "" && !validHttpsUrl(u))
+      return bad("bad_url", "updateUrl debe ser vacío o una URL https:// válida.");
+    next.updateUrl = u;
+  }
+  if ("title" in payload) {
+    const t = str(payload.title, 80);
+    if (!t || hasHtml(t)) return bad("bad_title", "Título inválido: corto y sin HTML.");
+    next.title = t;
+  }
+  if ("message" in payload) {
+    const m = str(payload.message, 300);
+    if (!m || hasHtml(m)) return bad("bad_message", "Mensaje inválido: corto y sin HTML.");
+    next.message = m;
+  }
+  const saved = await configSet("hub_control", JSON.stringify(next));
+  if (!saved)
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar el control." } };
+  return { code: 200, body: { ok: true, ...next } };
+}
 
 function cleanApp(a) {
   if (!a || typeof a !== "object") return null;
@@ -207,6 +311,35 @@ async function hubHandler(req, res, p) {
       return true;
     }
     const { code, body } = await handleCatalog();
+    sendJson(res, code, body);
+    return true;
+  }
+  if (req.method === "GET" && p === "/hub/control") {
+    if (rateLimited("ctl:" + ip, 60)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    const control = await readControl();
+    sendJson(res, 200, { ok: true, ...control });
+    return true;
+  }
+  if (req.method === "POST" && p === "/hub/admin/control") {
+    if (rateLimited("adm:" + ip, 20)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    if (!adminOk(req)) {
+      sendJson(res, 401, { ok: false, error: "unauthorized" });
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json", message: "Datos inválidos." });
+      return true;
+    }
+    const { code, body } = await handleAdminControl(payload || {});
     sendJson(res, code, body);
     return true;
   }
