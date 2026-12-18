@@ -16,6 +16,13 @@
 //                        hash en Supabase), registra el HWID y devuelve
 //                        token con plan. Sin firma buena no hay acceso.
 //   POST /hub/admin/vip-password -> cambia la contraseña VIP (hash).
+//   POST /hub/account/register -> crea cuenta (correo + contraseña),
+//                        UNA cuenta por teléfono (HWID) y un teléfono
+//                        por cuenta. Contraseña solo hash scrypt con sal.
+//   POST /hub/account/login    -> entra con correo + contraseña.
+//   POST /hub/account/me       -> valida el token de cuenta guardado.
+//                        /hub/access exige token de cuenta válido y el
+//                        plan FREE/VIP queda ligado a la cuenta.
 //   GET  /hub/catalog exige header x-hub-token válido: sin firma buena
 //                        el servidor no entrega contenido.
 const crypto = require("crypto");
@@ -239,8 +246,12 @@ async function handleSession(payload) {
   if (control.kill || versionCode < control.minVersion)
     return { code: 403, body: { ok: false, error: "blocked", ...control } };
   const hwid = typeof payload.hwid === "string" ? payload.hwid.toLowerCase() : "";
+  // v11: la sesión también exige cuenta válida de este teléfono.
+  const resolved = await resolveAccount(payload.accountToken, hwid);
+  if (!resolved)
+    return { code: 401, body: { ok: false, error: "bad_account", message: "Primero entra con tu cuenta." } };
   const { token, exp } = makeToken(versionCode, "free", hwid);
-  return { code: 200, body: { ok: true, token, exp, plan: "free" } };
+  return { code: 200, body: { ok: true, token, exp, plan: "free", email: resolved.email } };
 }
 
 // ---- Acceso FREE / VIP con HWID (v9) ----
@@ -312,31 +323,214 @@ async function registerDevice(hwid, plan, model, versionCode) {
   await configSet("hub_devices", JSON.stringify(devices));
 }
 
-// Acceso: el servidor verifica firma, control, plan y (VIP) contraseña.
-// FREE entra gratis; VIP solo con la contraseña correcta.
+// ---- Cuentas de usuario (v11) ----
+// Una cuenta por teléfono (HWID) y un teléfono por cuenta. En Supabase
+// config hub_accounts va un mapa correo -> {salt, hash, hwid, plan,
+// model, createdAt, lastSeen}. La contraseña nunca vive en claro:
+// hash scrypt con sal aleatoria por cuenta.
+const MAX_ACCOUNTS = 1000;
+const ACCOUNT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function normalizeEmail(v) {
+  return typeof v === "string" ? v.trim().toLowerCase().slice(0, 120) : "";
+}
+function emailOk(email) {
+  return /^[^\s@<>]{1,64}@[^\s@<>]{1,80}\.[^\s@<>]{2,}$/.test(email);
+}
+function maskEmail(email) {
+  const [user, domain] = String(email).split("@");
+  if (!domain) return "***";
+  return (user ? user[0] : "*") + "***@" + domain;
+}
+function accountHash(salt, password) {
+  return crypto.scryptSync(password, salt, 32).toString("hex");
+}
+function accountPasswordOk(account, password) {
+  if (!account || typeof password !== "string" || password.length > 128) return false;
+  try {
+    const given = accountHash(account.salt, password);
+    const a = Buffer.from(given);
+    const b = Buffer.from(String(account.hash || ""));
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+async function readAccounts() {
+  const raw = await configGet("hub_accounts");
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return {};
+}
+
+async function saveAccounts(accounts) {
+  const keys = Object.keys(accounts);
+  if (keys.length > MAX_ACCOUNTS) {
+    keys
+      .sort((a, b) => (accounts[a].lastSeen || 0) - (accounts[b].lastSeen || 0))
+      .slice(0, keys.length - MAX_ACCOUNTS)
+      .forEach((k) => delete accounts[k]);
+  }
+  return configSet("hub_accounts", JSON.stringify(accounts));
+}
+
+function findAccountByHwid(accounts, hwid) {
+  for (const email of Object.keys(accounts)) {
+    if (accounts[email] && accounts[email].hwid === hwid) return email;
+  }
+  return null;
+}
+
+// Token de cuenta firmado HMAC (30 días): lleva correo + HWID.
+function makeAccountToken(email, hwid) {
+  const exp = Date.now() + ACCOUNT_TTL_MS;
+  const payload = b64url(JSON.stringify({ typ: "account", email, hwid, exp }));
+  const mac = b64url(
+    crypto.createHmac("sha256", ADMIN_SECRET).update("hub-account." + payload).digest()
+  );
+  return { token: payload + "." + mac, exp };
+}
+
+function accountTokenData(token) {
+  if (!ADMIN_SECRET || typeof token !== "string" || token.length > 2000) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const expected = b64url(
+    crypto.createHmac("sha256", ADMIN_SECRET).update("hub-account." + parts[0]).digest()
+  );
+  const a = Buffer.from(parts[1]);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(
+      Buffer.from(parts[0].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")
+    );
+    if (data.typ !== "account" || !emailOk(data.email || "")) return null;
+    if (!/^[0-9a-f]{64}$/.test(data.hwid || "")) return null;
+    if (typeof data.exp !== "number" || data.exp <= Date.now()) return null;
+    return { email: data.email, hwid: data.hwid, exp: data.exp };
+  } catch {
+    return null;
+  }
+}
+
+// Validación común de cuenta/acceso: versión, firma, HWID y control.
+async function validateDevice(payload) {
+  const versionCode = payload ? payload.versionCode : null;
+  if (!Number.isInteger(versionCode) || versionCode < 1 || versionCode > 100000)
+    return { error: { code: 400, body: { ok: false, error: "bad_version" } } };
+  if (!sigOk(payload.sig))
+    return { error: { code: 403, body: { ok: false, error: "bad_signature" } } };
+  const hwid = typeof payload.hwid === "string" ? payload.hwid.toLowerCase() : "";
+  if (!/^[0-9a-f]{64}$/.test(hwid))
+    return { error: { code: 400, body: { ok: false, error: "bad_hwid", message: "Dispositivo no válido." } } };
+  if (!ADMIN_SECRET)
+    return { error: { code: 503, body: { ok: false, error: "storage_unavailable" } } };
+  const control = await readControl();
+  if (control.kill || versionCode < control.minVersion)
+    return { error: { code: 403, body: { ok: false, error: "blocked", ...control } } };
+  const model = str(payload.model, 60).replace(/[<>"']/g, "");
+  return { versionCode, hwid, model };
+}
+
+async function handleAccountRegister(payload) {
+  const v = await validateDevice(payload);
+  if (v.error) return v.error;
+  const email = normalizeEmail(payload.email);
+  const password = typeof payload.password === "string" ? payload.password : "";
+  if (!emailOk(email))
+    return { code: 400, body: { ok: false, error: "bad_email", message: "Escribe un correo válido, ejemplo: tu.correo@gmail.com" } };
+  if (password.length < 6 || password.length > 128)
+    return { code: 400, body: { ok: false, error: "bad_password", message: "La contraseña necesita al menos 6 caracteres." } };
+  const accounts = await readAccounts();
+  if (accounts[email])
+    return { code: 409, body: { ok: false, error: "cuenta_existe", message: "Ese correo ya tiene cuenta. Entra con tu contraseña." } };
+  const existing = findAccountByHwid(accounts, v.hwid);
+  if (existing)
+    return { code: 409, body: { ok: false, error: "ya_tienes_cuenta", message: "Ya tienes una cuenta en este teléfono (" + maskEmail(existing) + "). Usa tu mismo correo electrónico." } };
+  const now = Math.floor(Date.now() / 1000);
+  const salt = crypto.randomBytes(16).toString("hex");
+  accounts[email] = {
+    salt,
+    hash: accountHash(salt, password),
+    hwid: v.hwid,
+    plan: "free",
+    model: v.model,
+    createdAt: now,
+    lastSeen: now,
+  };
+  if (!(await saveAccounts(accounts)))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo crear la cuenta, intenta luego." } };
+  const { token, exp } = makeAccountToken(email, v.hwid);
+  return { code: 200, body: { ok: true, accountToken: token, exp, email, plan: "free" } };
+}
+
+async function handleAccountLogin(payload) {
+  const v = await validateDevice(payload);
+  if (v.error) return v.error;
+  const email = normalizeEmail(payload.email);
+  const password = typeof payload.password === "string" ? payload.password : "";
+  const accounts = await readAccounts();
+  const account = accounts[email];
+  if (!account || !accountPasswordOk(account, password))
+    return { code: 403, body: { ok: false, error: "bad_credentials", message: "Correo o contraseña incorrectos." } };
+  if (account.hwid !== v.hwid)
+    return { code: 403, body: { ok: false, error: "cuenta_otro_telefono", message: "Esa cuenta ya está en otro teléfono. Solo una cuenta por teléfono: usa el teléfono donde la creaste." } };
+  account.lastSeen = Math.floor(Date.now() / 1000);
+  account.model = v.model;
+  await saveAccounts(accounts);
+  const { token, exp } = makeAccountToken(email, v.hwid);
+  return { code: 200, body: { ok: true, accountToken: token, exp, email, plan: account.plan === "vip" ? "vip" : "free" } };
+}
+
+// Valida el token de cuenta guardado en el teléfono contra el registro.
+async function resolveAccount(accountToken, hwid) {
+  const td = accountTokenData(accountToken);
+  if (!td || td.hwid !== hwid) return null;
+  const accounts = await readAccounts();
+  const account = accounts[td.email];
+  if (!account || account.hwid !== hwid) return null;
+  return { email: td.email, account, accounts };
+}
+
+async function handleAccountMe(payload) {
+  const v = await validateDevice(payload);
+  if (v.error) return v.error;
+  const resolved = await resolveAccount(payload.accountToken, v.hwid);
+  if (!resolved)
+    return { code: 401, body: { ok: false, error: "bad_account", message: "Tu sesión ya no es válida. Entra con tu cuenta." } };
+  resolved.account.lastSeen = Math.floor(Date.now() / 1000);
+  await saveAccounts(resolved.accounts);
+  return { code: 200, body: { ok: true, email: resolved.email, plan: resolved.account.plan === "vip" ? "vip" : "free" } };
+}
+
+// Acceso: el servidor verifica firma, control, cuenta, plan y (VIP)
+// contraseña. FREE entra gratis; VIP solo con la contraseña correcta.
+// El plan queda ligado a la cuenta.
 async function handleAccess(payload) {
   const plan = payload ? payload.plan : null;
   if (plan !== "free" && plan !== "vip")
     return { code: 400, body: { ok: false, error: "bad_plan", message: "Elige FREE o VIP." } };
-  const versionCode = payload.versionCode;
-  if (!Number.isInteger(versionCode) || versionCode < 1 || versionCode > 100000)
-    return { code: 400, body: { ok: false, error: "bad_version" } };
-  if (!sigOk(payload.sig))
-    return { code: 403, body: { ok: false, error: "bad_signature" } };
-  const hwid = typeof payload.hwid === "string" ? payload.hwid.toLowerCase() : "";
-  if (!/^[0-9a-f]{64}$/.test(hwid))
-    return { code: 400, body: { ok: false, error: "bad_hwid", message: "Dispositivo no válido." } };
-  if (!ADMIN_SECRET)
-    return { code: 503, body: { ok: false, error: "storage_unavailable" } };
-  const control = await readControl();
-  if (control.kill || versionCode < control.minVersion)
-    return { code: 403, body: { ok: false, error: "blocked", ...control } };
+  const v = await validateDevice(payload);
+  if (v.error) return v.error;
+  // Sin cuenta válida no hay acceso: primero la cuenta, luego el plan.
+  const resolved = await resolveAccount(payload.accountToken, v.hwid);
+  if (!resolved)
+    return { code: 401, body: { ok: false, error: "bad_account", message: "Primero entra con tu cuenta." } };
   if (plan === "vip" && !(await vipPasswordOk(payload.password)))
     return { code: 403, body: { ok: false, error: "bad_password", message: "Contraseña VIP incorrecta." } };
-  const model = str(payload.model, 60).replace(/[<>"']/g, "");
-  await registerDevice(hwid, plan, model, versionCode);
-  const { token, exp } = makeToken(versionCode, plan, hwid);
-  return { code: 200, body: { ok: true, token, exp, plan } };
+  // El plan queda ligado a la cuenta.
+  resolved.account.plan = plan;
+  resolved.account.lastSeen = Math.floor(Date.now() / 1000);
+  resolved.account.model = v.model;
+  await saveAccounts(resolved.accounts);
+  await registerDevice(v.hwid, plan, v.model, v.versionCode);
+  const { token, exp } = makeToken(v.versionCode, plan, v.hwid);
+  return { code: 200, body: { ok: true, token, exp, plan, email: resolved.email } };
 }
 
 // Actualización parcial del control con validación estricta.
@@ -594,6 +788,35 @@ async function hubHandler(req, res, p) {
       return true;
     }
     const { code, body } = await handleAdminVipPassword(payload || {});
+    sendJson(res, code, body);
+    return true;
+  }
+  if (req.method === "POST" &&
+      (p === "/hub/account/register" || p === "/hub/account/login" || p === "/hub/account/me")) {
+    if (rateLimited("acct:" + ip, 15)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited", message: "Demasiados intentos, espera un minuto." });
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json" });
+      return true;
+    }
+    payload = payload || {};
+    // Intentos de login limitados por IP + correo.
+    if (p === "/hub/account/login") {
+      const emailKey = normalizeEmail(payload.email).slice(0, 80);
+      if (rateLimited("login:" + ip + ":" + emailKey, 8)) {
+        sendJson(res, 429, { ok: false, error: "rate_limited", message: "Demasiados intentos, espera un minuto." });
+        return true;
+      }
+    }
+    const handler = p === "/hub/account/register" ? handleAccountRegister
+      : p === "/hub/account/login" ? handleAccountLogin
+      : handleAccountMe;
+    const { code, body } = await handler(payload);
     sendJson(res, code, body);
     return true;
   }
