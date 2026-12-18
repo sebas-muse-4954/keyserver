@@ -11,6 +11,11 @@
 //                        desde el servidor sin tocar el APK.
 //   POST /hub/session -> {versionCode, sig}: valida firma del APK y el
 //                        control, devuelve token corto firmado (HMAC).
+//   POST /hub/access  -> {plan, password?, hwid, versionCode, sig, model}:
+//                        acceso FREE o VIP (contraseña verificada contra
+//                        hash en Supabase), registra el HWID y devuelve
+//                        token con plan. Sin firma buena no hay acceso.
+//   POST /hub/admin/vip-password -> cambia la contraseña VIP (hash).
 //   GET  /hub/catalog exige header x-hub-token válido: sin firma buena
 //                        el servidor no entrega contenido.
 const crypto = require("crypto");
@@ -174,33 +179,51 @@ function sigOk(sig) {
 const b64url = (buf) =>
   Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
-function makeToken(versionCode) {
+function makeToken(versionCode, plan, hwid) {
   const exp = Date.now() + TOKEN_TTL_MS;
-  const payload = b64url(JSON.stringify({ v: versionCode, exp }));
+  const payload = b64url(JSON.stringify({
+    v: versionCode,
+    plan: plan === "vip" ? "vip" : "free",
+    hwid: typeof hwid === "string" ? hwid.slice(0, 64) : "",
+    exp,
+  }));
   const mac = b64url(
     crypto.createHmac("sha256", ADMIN_SECRET).update("hub-session." + payload).digest()
   );
   return { token: payload + "." + mac, exp };
 }
 
-function tokenOk(token) {
-  if (!ADMIN_SECRET || typeof token !== "string") return false;
+// Devuelve los datos del token si la firma HMAC y la expiración van
+// bien; si no, null. El plan viaja dentro del token firmado.
+function tokenData(token) {
+  if (!ADMIN_SECRET || typeof token !== "string") return null;
   const parts = token.split(".");
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return null;
   const expected = b64url(
     crypto.createHmac("sha256", ADMIN_SECRET).update("hub-session." + parts[0]).digest()
   );
   const a = Buffer.from(parts[1]);
   const b = Buffer.from(expected);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
     const data = JSON.parse(
       Buffer.from(parts[0].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")
     );
-    return Number.isInteger(data.v) && data.v >= 1 && typeof data.exp === "number" && data.exp > Date.now();
+    if (!Number.isInteger(data.v) || data.v < 1) return null;
+    if (typeof data.exp !== "number" || data.exp <= Date.now()) return null;
+    return {
+      v: data.v,
+      plan: data.plan === "vip" ? "vip" : "free",
+      hwid: typeof data.hwid === "string" ? data.hwid : "",
+      exp: data.exp,
+    };
   } catch {
-    return false;
+    return null;
   }
+}
+
+function tokenOk(token) {
+  return tokenData(token) !== null;
 }
 
 // Sesión: solo con la firma correcta y sin kill/versión vieja.
@@ -215,8 +238,105 @@ async function handleSession(payload) {
   const control = await readControl();
   if (control.kill || versionCode < control.minVersion)
     return { code: 403, body: { ok: false, error: "blocked", ...control } };
-  const { token, exp } = makeToken(versionCode);
-  return { code: 200, body: { ok: true, token, exp } };
+  const hwid = typeof payload.hwid === "string" ? payload.hwid.toLowerCase() : "";
+  const { token, exp } = makeToken(versionCode, "free", hwid);
+  return { code: 200, body: { ok: true, token, exp, plan: "free" } };
+}
+
+// ---- Acceso FREE / VIP con HWID (v9) ----
+// La contraseña VIP nunca vive en claro: en Supabase config
+// hub_vip_hash va {salt, hash} con SHA-256(salt + ":" + contraseña).
+function vipHash(salt, password) {
+  return crypto.createHash("sha256").update(salt + ":" + password).digest("hex");
+}
+
+async function vipPasswordOk(password) {
+  if (typeof password !== "string" || password.length < 1 || password.length > 128)
+    return false;
+  const raw = await configGet("hub_vip_hash");
+  if (!raw) return false;
+  try {
+    const saved = JSON.parse(raw);
+    if (!saved || typeof saved.salt !== "string" || typeof saved.hash !== "string")
+      return false;
+    const given = vipHash(saved.salt, password);
+    const a = Buffer.from(given);
+    const b = Buffer.from(saved.hash);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+async function handleAdminVipPassword(payload) {
+  const password = typeof payload.password === "string" ? payload.password : "";
+  if (password.length < 8 || password.length > 64)
+    return { code: 400, body: { ok: false, error: "bad_password", message: "La contraseña VIP debe tener entre 8 y 64 caracteres." } };
+  const salt = crypto.randomBytes(16).toString("hex");
+  const saved = await configSet("hub_vip_hash", JSON.stringify({ salt, hash: vipHash(salt, password) }));
+  if (!saved)
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar la contraseña." } };
+  return { code: 200, body: { ok: true, message: "Contraseña VIP actualizada." } };
+}
+
+const MAX_DEVICES = 500;
+
+// Registro de dispositivos por HWID en Supabase config hub_devices:
+// hwid -> {firstSeen, lastSeen, plan, model, versionCode}. Con tope:
+// al pasar de MAX_DEVICES se podan los de lastSeen más viejo.
+async function registerDevice(hwid, plan, model, versionCode) {
+  let devices = {};
+  const raw = await configGet("hub_devices");
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) devices = parsed;
+    } catch {}
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const prev = devices[hwid] && typeof devices[hwid] === "object" ? devices[hwid] : {};
+  devices[hwid] = {
+    firstSeen: Number.isInteger(prev.firstSeen) ? prev.firstSeen : now,
+    lastSeen: now,
+    plan,
+    model,
+    versionCode,
+  };
+  const keys = Object.keys(devices);
+  if (keys.length > MAX_DEVICES) {
+    keys
+      .sort((a, b) => (devices[a].lastSeen || 0) - (devices[b].lastSeen || 0))
+      .slice(0, keys.length - MAX_DEVICES)
+      .forEach((k) => delete devices[k]);
+  }
+  await configSet("hub_devices", JSON.stringify(devices));
+}
+
+// Acceso: el servidor verifica firma, control, plan y (VIP) contraseña.
+// FREE entra gratis; VIP solo con la contraseña correcta.
+async function handleAccess(payload) {
+  const plan = payload ? payload.plan : null;
+  if (plan !== "free" && plan !== "vip")
+    return { code: 400, body: { ok: false, error: "bad_plan", message: "Elige FREE o VIP." } };
+  const versionCode = payload.versionCode;
+  if (!Number.isInteger(versionCode) || versionCode < 1 || versionCode > 100000)
+    return { code: 400, body: { ok: false, error: "bad_version" } };
+  if (!sigOk(payload.sig))
+    return { code: 403, body: { ok: false, error: "bad_signature" } };
+  const hwid = typeof payload.hwid === "string" ? payload.hwid.toLowerCase() : "";
+  if (!/^[0-9a-f]{64}$/.test(hwid))
+    return { code: 400, body: { ok: false, error: "bad_hwid", message: "Dispositivo no válido." } };
+  if (!ADMIN_SECRET)
+    return { code: 503, body: { ok: false, error: "storage_unavailable" } };
+  const control = await readControl();
+  if (control.kill || versionCode < control.minVersion)
+    return { code: 403, body: { ok: false, error: "blocked", ...control } };
+  if (plan === "vip" && !(await vipPasswordOk(payload.password)))
+    return { code: 403, body: { ok: false, error: "bad_password", message: "Contraseña VIP incorrecta." } };
+  const model = str(payload.model, 60).replace(/[<>"']/g, "");
+  await registerDevice(hwid, plan, model, versionCode);
+  const { token, exp } = makeToken(versionCode, plan, hwid);
+  return { code: 200, body: { ok: true, token, exp, plan } };
 }
 
 // Actualización parcial del control con validación estricta.
@@ -279,11 +399,11 @@ function cleanApp(a) {
   };
 }
 
-async function handleCatalog() {
+async function handleCatalog(plan) {
   // Por ahora el catálogo va vacío a propósito (decisión de BUENO):
   // no se muestra nada hasta que se abra el catálogo (CATALOG_OPEN=true).
   const CATALOG_OPEN = false;
-  if (!CATALOG_OPEN) return { code: 200, body: { ok: true, apps: [] } };
+  if (!CATALOG_OPEN) return { code: 200, body: { ok: true, plan: plan === "vip" ? "vip" : "free", apps: [] } };
   let approved = [];
   const raw = await configGet("hub_catalog");
   if (raw) {
@@ -294,7 +414,7 @@ async function handleCatalog() {
   }
   const seen = new Set(SEED.map((a) => a.id));
   const apps = [...SEED, ...approved.filter((a) => !seen.has(a.id))];
-  return { code: 200, body: { ok: true, apps } };
+  return { code: 200, body: { ok: true, plan: plan === "vip" ? "vip" : "free", apps } };
 }
 
 async function handlePublish(payload, ip) {
@@ -378,11 +498,12 @@ async function hubHandler(req, res, p) {
       return true;
     }
     // El contenido solo sale con token de sesión (firma válida).
-    if (!tokenOk(req.headers["x-hub-token"])) {
+    const td = tokenData(req.headers["x-hub-token"]);
+    if (!td) {
       sendJson(res, 401, { ok: false, error: "unauthorized" });
       return true;
     }
-    const { code, body } = await handleCatalog();
+    const { code, body } = await handleCatalog(td.plan);
     sendJson(res, code, body);
     return true;
   }
@@ -431,6 +552,51 @@ async function hubHandler(req, res, p) {
     sendJson(res, code, body);
     return true;
   }
+  if (req.method === "POST" && p === "/hub/access") {
+    if (rateLimited("acc:" + ip, 30)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json" });
+      return true;
+    }
+    payload = payload || {};
+    // Intentos VIP limitados por IP + HWID: 5 por minuto.
+    if (payload.plan === "vip") {
+      const hwidKey = typeof payload.hwid === "string" ? payload.hwid.slice(0, 64) : "?";
+      if (rateLimited("vip:" + ip + ":" + hwidKey, 5)) {
+        sendJson(res, 429, { ok: false, error: "rate_limited", message: "Demasiados intentos VIP, espera un minuto." });
+        return true;
+      }
+    }
+    const { code, body } = await handleAccess(payload);
+    sendJson(res, code, body);
+    return true;
+  }
+  if (req.method === "POST" && p === "/hub/admin/vip-password") {
+    if (rateLimited("adm:" + ip, 20)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    if (!adminOk(req)) {
+      sendJson(res, 401, { ok: false, error: "unauthorized" });
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json", message: "Datos inválidos." });
+      return true;
+    }
+    const { code, body } = await handleAdminVipPassword(payload || {});
+    sendJson(res, code, body);
+    return true;
+  }
   if (req.method === "POST" && p === "/hub/publish") {
     if (rateLimited("pub:" + ip, 5)) {
       sendJson(res, 429, {
@@ -455,4 +621,4 @@ async function hubHandler(req, res, p) {
   return true;
 }
 
-module.exports = { hubHandler, handleCatalog, handlePublish, handleSession, tokenOk, SEED, CATEGORIES };
+module.exports = { hubHandler, handleCatalog, handlePublish, handleSession, handleAccess, tokenOk, tokenData, SEED, CATEGORIES };
