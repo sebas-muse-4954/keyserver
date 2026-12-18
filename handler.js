@@ -9,6 +9,7 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const { arenaHandler } = require("./arena");
 
 const DIR = __dirname;
 const SECRETS_FILE = path.join(DIR, "secrets.json");
@@ -212,6 +213,9 @@ async function handler(req, res) {
     if (req.method === "GET" && p === "/health") {
       return sendJson(res, 200, { ok: true });
     }
+
+    // Países Arena GREEN: endpoints JSON en claro (/arena/chat, /arena/ai-turn)
+    if (await arenaHandler(req, res, p)) return;
 
     if (req.method !== "POST") {
       return sendJson(res, 404, { error: "not_found" });
