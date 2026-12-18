@@ -614,6 +614,7 @@ function cleanApp(a) {
     description: str(a.description, 600),
     author: str(a.author, 40) || "Anónimo",
     size: typeof a.size === "number" && a.size >= 0 ? Math.floor(a.size) : 0,
+    sizeText: str(a.sizeText, 30),
     downloadUrl,
     icon: str(a.icon, 8) || (category === "bots" ? "🤖" : category === "local" ? "🎮" : "🌐"),
     platform: a.platform === "telegram" ? "telegram" : a.platform === "whatsapp" ? "whatsapp" : "",
@@ -622,29 +623,126 @@ function cleanApp(a) {
   };
 }
 
-async function handleCatalog(plan) {
-  // v12: catálogo abierto solo con bots (ejemplo Próximamente en
-  // SEED + aprobados de hub_catalog). Juegos siguen vacíos hasta
-  // que se metan entradas local/online.
-  let approved = [];
+async function readPublished() {
   const raw = await configGet("hub_catalog");
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) approved = parsed.map(cleanApp).filter(Boolean);
-    } catch {}
-  }
-  const seen = new Set(SEED.map((a) => a.id));
-  const apps = [...SEED.map(cleanApp).filter(Boolean),
-    ...approved.filter((a) => !seen.has(a.id))];
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.map(cleanApp).filter(Boolean);
+  } catch {}
+  return [];
+}
+
+async function readHidden() {
+  const raw = await configGet("hub_hidden");
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((x) => typeof x === "string").slice(0, 200);
+  } catch {}
+  return [];
+}
+
+// Catálogo completo: semilla (menos ocultos) + publicados desde
+// VEXEL ADMIN (hub_catalog en Supabase). Cada entrada lleva source
+// para que el admin sepa cuáles son de ejemplo.
+async function mergedCatalog() {
+  const [published, hidden] = await Promise.all([readPublished(), readHidden()]);
+  const hiddenSet = new Set(hidden);
+  const seed = SEED.map(cleanApp).filter(Boolean)
+    .filter((a) => !hiddenSet.has(a.id))
+    .map((a) => ({ ...a, source: "seed" }));
+  const seen = new Set(seed.map((a) => a.id));
+  const extra = published.filter((a) => !seen.has(a.id) && !hiddenSet.has(a.id))
+    .map((a) => ({ ...a, source: "published" }));
+  return [...seed, ...extra];
+}
+
+function catalogCounts(apps) {
   const bots = apps.filter((a) => a.category === "bots");
-  const counts = {
+  return {
     free: bots.filter((a) => a.plan !== "vip").length,
     vip: bots.filter((a) => a.plan === "vip").length,
     whatsapp: bots.filter((a) => a.platform === "whatsapp").length,
     telegram: bots.filter((a) => a.platform === "telegram").length,
   };
-  return { code: 200, body: { ok: true, plan: plan === "vip" ? "vip" : "free", apps, counts } };
+}
+
+async function handleCatalog(plan) {
+  const apps = await mergedCatalog();
+  return { code: 200, body: { ok: true, plan: plan === "vip" ? "vip" : "free", apps, counts: catalogCounts(apps) } };
+}
+
+// ---- Admin de catálogo (VEXEL ADMIN): publicar/quitar directo ----
+// Solo con x-admin-secret. Validación igual de estricta que publish.
+async function handleAdminCatalogList() {
+  const apps = await mergedCatalog();
+  const control = await readControl();
+  return { code: 200, body: { ok: true, apps, counts: catalogCounts(apps), control } };
+}
+
+async function handleAdminCatalogCreate(payload) {
+  const bad = (error, message) => ({ code: 400, body: { ok: false, error, message } });
+  const name = str(payload.name, 60);
+  const category = str(payload.category, 10);
+  const platform = str(payload.platform, 10) || "none";
+  const plan = str(payload.plan, 10) || "free";
+  const description = str(payload.description, 600);
+  const version = str(payload.version, 20) || "1.0";
+  const author = str(payload.author, 40) || "VEXEL APPS";
+  const sizeText = str(payload.sizeText, 30);
+  const downloadUrl = str(payload.downloadUrl, 500);
+  if (name.length < 3) return bad("bad_name", "El nombre necesita al menos 3 letras.");
+  if (!CATEGORIES.includes(category)) return bad("bad_category", "Categoría inválida: bots, local u online.");
+  if (!["whatsapp", "telegram", "none"].includes(platform)) return bad("bad_platform", "Plataforma inválida.");
+  if (category === "bots" && platform === "none") return bad("bad_platform", "Un bot necesita plataforma: WhatsApp o Telegram.");
+  if (!["free", "vip"].includes(plan)) return bad("bad_plan", "Plan inválido: free o vip.");
+  if (description.length < 10) return bad("bad_description", "La descripción necesita al menos 10 letras.");
+  if (!/^[0-9][0-9A-Za-z.\-]{0,19}$/.test(version)) return bad("bad_version", "Versión inválida, ejemplo: 1.0");
+  if (downloadUrl !== "" && !validHttpsUrl(downloadUrl))
+    return bad("bad_url", "La URL debe ser vacía o https:// válida, sin javascript: ni data:.");
+  if ([name, description, author, sizeText, downloadUrl].some(hasHtml))
+    return bad("bad_content", "Sin HTML ni códigos raros en los textos.");
+  const published = await readPublished();
+  if (published.length >= 200) return { code: 429, body: { ok: false, error: "catalog_full", message: "Catálogo lleno." } };
+  if (published.some((a) => a.name.toLowerCase() === name.toLowerCase() && a.category === category))
+    return { code: 409, body: { ok: false, error: "duplicate", message: "Ya hay una entrada con ese nombre en esa sesión." } };
+  const entry = cleanApp({
+    id: "pub-" + crypto.randomBytes(6).toString("hex"),
+    name, category, platform: platform === "none" ? "" : platform, plan,
+    description, version, author, sizeText, downloadUrl,
+    icon: category === "bots" ? (plan === "vip" ? "👑" : "🤖") : category === "local" ? "🎮" : "🌐",
+    ...(downloadUrl ? {} : { note: "Próximamente" }),
+  });
+  published.push(entry);
+  if (!(await configSet("hub_catalog", JSON.stringify(published))))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar." } };
+  const apps = await mergedCatalog();
+  return { code: 200, body: { ok: true, entry: { ...entry, source: "published" }, apps, counts: catalogCounts(apps) } };
+}
+
+async function handleAdminCatalogDelete(id) {
+  const cleanId = str(id, 60);
+  if (!cleanId) return { code: 400, body: { ok: false, error: "bad_id", message: "Falta el id." } };
+  const published = await readPublished();
+  const idx = published.findIndex((a) => a.id === cleanId);
+  if (idx >= 0) {
+    published.splice(idx, 1);
+    if (!(await configSet("hub_catalog", JSON.stringify(published))))
+      return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar." } };
+  } else if (SEED.some((a) => a.id === cleanId)) {
+    // Ejemplo de la semilla: se oculta guardando su id en hub_hidden.
+    const hidden = await readHidden();
+    if (!hidden.includes(cleanId)) {
+      hidden.push(cleanId);
+      if (!(await configSet("hub_hidden", JSON.stringify(hidden.slice(0, 200)))))
+        return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar." } };
+    }
+  } else {
+    return { code: 404, body: { ok: false, error: "not_found", message: "Esa entrada ya no existe." } };
+  }
+  const apps = await mergedCatalog();
+  return { code: 200, body: { ok: true, removed: cleanId, apps, counts: catalogCounts(apps) } };
 }
 
 async function handlePublish(payload, ip) {
@@ -714,7 +812,7 @@ async function handlePublish(payload, ip) {
   };
 }
 
-async function hubHandler(req, res, p) {
+async function hubHandler(req, res, p, searchParams) {
   if (!p.startsWith("/hub/")) return false;
   const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "?").split(",")[0].trim();
 
@@ -854,6 +952,37 @@ async function hubHandler(req, res, p) {
       : p === "/hub/account/login" ? handleAccountLogin
       : handleAccountMe;
     const { code, body } = await handler(payload);
+    sendJson(res, code, body);
+    return true;
+  }
+  if (p === "/hub/admin/catalog" && (req.method === "GET" || req.method === "POST" || req.method === "DELETE")) {
+    if (rateLimited("admc:" + ip, 60)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    if (!adminOk(req)) {
+      sendJson(res, 401, { ok: false, error: "unauthorized" });
+      return true;
+    }
+    if (req.method === "GET") {
+      const { code, body } = await handleAdminCatalogList();
+      sendJson(res, code, body);
+      return true;
+    }
+    if (req.method === "DELETE") {
+      const id = searchParams ? searchParams.get("id") : "";
+      const { code, body } = await handleAdminCatalogDelete(id || "");
+      sendJson(res, code, body);
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json", message: "Datos inválidos." });
+      return true;
+    }
+    const { code, body } = await handleAdminCatalogCreate(payload || {});
     sendJson(res, code, body);
     return true;
   }

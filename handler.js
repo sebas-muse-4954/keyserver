@@ -219,7 +219,7 @@ async function handler(req, res) {
     if (await arenaHandler(req, res, p)) return;
 
     // GREEN Hub: catálogo de APKs (/hub/health, /hub/catalog, /hub/publish)
-    if (await hubHandler(req, res, p)) return;
+    if (await hubHandler(req, res, p, url.searchParams)) return;
 
     if (req.method !== "POST") {
       return sendJson(res, 404, { error: "not_found" });
