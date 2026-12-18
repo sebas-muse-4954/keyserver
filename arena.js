@@ -5,6 +5,7 @@
 // La API key vive SOLO en el servidor: env GROQ_API_KEY (o secrets.groqApiKey
 // en local). Nunca se imprime ni se devuelve. Si no hay key o la IA falla,
 // responde el cerebro local determinista para que el juego nunca se caiga.
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
@@ -13,8 +14,35 @@ try {
   secrets = JSON.parse(fs.readFileSync(path.join(__dirname, "secrets.json"), "utf8"));
 } catch {}
 
-const GROQ_API_KEY = process.env.GROQ_API_KEY || secrets.groqApiKey || "";
-const GROQ_MODEL = process.env.GROQ_MODEL || secrets.groqModel || "llama-3.3-70b-versatile";
+const GROQ_MODEL = process.env.GROQ_MODEL || secrets.groqModel || "openai/gpt-oss-120b";
+
+// La key puede venir de env GROQ_API_KEY o, cifrada con AES_KEY, de la tabla
+// config de Supabase (clave groq_api_key_enc, formato iv:ct:tag en base64).
+// Así vive solo en el servidor sin pasar por el repo ni por el APK.
+let groqKeyCache = process.env.GROQ_API_KEY || secrets.groqApiKey || "";
+let groqKeyCacheAt = groqKeyCache ? Date.now() : 0;
+async function getGroqKey() {
+  if (groqKeyCache && Date.now() - groqKeyCacheAt < 300000) return groqKeyCache;
+  const supabaseUrl = (process.env.SUPABASE_URL || secrets.supabaseUrl || "").replace(/\/$/, "");
+  const supabaseKey = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || secrets.supabaseServiceKey || "";
+  const aesKey = Buffer.from(process.env.AES_KEY || secrets.aesKey || "", "hex");
+  if (!supabaseUrl || !supabaseKey || aesKey.length !== 32) return groqKeyCache;
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/config?key=eq.groq_api_key_enc&select=value&limit=1`, {
+      headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}` },
+    });
+    const rows = await res.json();
+    const enc = rows?.[0]?.value;
+    if (typeof enc === "string") {
+      const [iv, ct, tag] = enc.split(":").map((s) => Buffer.from(s, "base64"));
+      const decipher = crypto.createDecipheriv("aes-256-gcm", aesKey, iv);
+      decipher.setAuthTag(tag);
+      groqKeyCache = Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+      groqKeyCacheAt = Date.now();
+    }
+  } catch {}
+  return groqKeyCache;
+}
 const ACTIONS = ["trabajar", "minar", "comprar_gente", "comprar_soldados", "comprar_armas", "negociar", "atacar", "pasar"];
 
 // Rate limit simple en memoria por IP (serverless: best-effort).
@@ -98,14 +126,15 @@ function localChat(message, context) {
 
 // ---- IA (Groq) ----
 async function groqChat(system, user, maxTokens = 300) {
-  if (!GROQ_API_KEY) return null;
+  const apiKey = await getGroqKey();
+  if (!apiKey) return null;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 12000);
   try {
     const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
       signal: ctrl.signal,
-      headers: { Authorization: `Bearer ${GROQ_API_KEY}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
         model: GROQ_MODEL,
         temperature: 0.8,
@@ -181,7 +210,7 @@ async function handleTurn(payload) {
 async function arenaHandler(req, res, p) {
   if (!p.startsWith("/arena/")) return false;
   if (req.method === "GET" && p === "/arena/health") {
-    sendJson(res, 200, { ok: true, service: "paises-arena-green", ia: Boolean(GROQ_API_KEY) });
+    sendJson(res, 200, { ok: true, service: "paises-arena-green", ia: Boolean(await getGroqKey()) });
     return true;
   }
   if (req.method !== "POST" || (p !== "/arena/chat" && p !== "/arena/ai-turn")) {
