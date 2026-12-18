@@ -1,7 +1,7 @@
-// hub.js — GREEN Hub: catálogo de APKs de Sebas (bots de WhatsApp, juegos
-// locales y juegos en línea) con seguridad desde el servidor.
-//   GET  /hub/health  -> {ok, service:"green-hub"}
-//   GET  /hub/catalog -> {ok, apps:[...]}  (semilla + aprobadas en Supabase)
+// hub.js — VEXEL APPS: catálogo de APKs (bots de WhatsApp, juegos locales
+// y juegos en línea) con seguridad desde el servidor. Autor: BUENO.
+//   GET  /hub/health  -> {ok, service:"vexel-apps"}
+//   GET  /hub/catalog -> {ok, apps:[...]}  (vacío por ahora: nada publicado aún)
 //   POST /hub/publish -> valida y guarda PENDIENTE de revisión, nunca publica
 //                        directo. Nada de secretos en respuestas ni logs.
 const crypto = require("crypto");
@@ -20,47 +20,7 @@ const SUPABASE_KEY =
 const CATEGORIES = ["bots", "local", "online"];
 const MAX_PENDING = 100;
 
-const SEED = [
-  {
-    id: "paises-arena-green",
-    name: "Países Arena GREEN",
-    category: "online",
-    version: "6.0",
-    description:
-      "Mini mundo abierto con 16 países: trabaja, mina, compra gente, soldados y armas, negocia cara a cara con presidentes IA, ataca con aviones y tanques, camina por tu ciudad y mira países destruirse y reconstruirse. IA en el servidor, sin key en el teléfono.",
-    author: "Sebas / GREEN",
-    size: 61956,
-    downloadUrl:
-      "https://raw.githubusercontent.com/sebas-muse-4954/keyserver/main/apps/PaisesArena-GREEN-v6.apk",
-    icon: "🌎",
-  },
-  {
-    id: "chispita-bot",
-    name: "Chispita Bot WhatsApp",
-    category: "bots",
-    version: "1.69",
-    description:
-      "Bot de WhatsApp de Sebas: IA, stickers con sonido y 3D, descargas de TikTok/Facebook, carrusel, licencias con tarjeta QR. Corre en la nube de GREEN, no se descarga: se usa en los grupos autorizados con tarjeta de licencia.",
-    author: "Sebas / GREEN",
-    size: 0,
-    downloadUrl: "",
-    icon: "🤖",
-    note: "Corre en la nube, sin descarga",
-  },
-  {
-    id: "green-hub",
-    name: "GREEN Hub",
-    category: "local",
-    version: "1.0",
-    description:
-      "Esta tienda: catálogo de bots de WhatsApp, juegos locales y juegos en línea de Sebas, con info y descarga de cada APK. Publica tu app y queda pendiente de revisión en el servidor.",
-    author: "Sebas / GREEN",
-    size: 0,
-    downloadUrl: "",
-    icon: "🟢",
-    note: "Ya la tienes instalada",
-  },
-];
+const SEED = []; // Catálogo vacío por ahora: todavía no se mete nada.
 
 // Rate limit en memoria por IP (serverless: best-effort).
 const hits = new Map();
@@ -149,6 +109,10 @@ function cleanApp(a) {
 }
 
 async function handleCatalog() {
+  // Por ahora el catálogo va vacío a propósito (decisión de BUENO):
+  // no se muestra nada hasta que se abra el catálogo (CATALOG_OPEN=true).
+  const CATALOG_OPEN = false;
+  if (!CATALOG_OPEN) return { code: 200, body: { ok: true, apps: [] } };
   let approved = [];
   const raw = await configGet("hub_catalog");
   if (raw) {
@@ -234,7 +198,7 @@ async function hubHandler(req, res, p) {
   const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "?").split(",")[0].trim();
 
   if (req.method === "GET" && p === "/hub/health") {
-    sendJson(res, 200, { ok: true, service: "green-hub" });
+    sendJson(res, 200, { ok: true, service: "vexel-apps" });
     return true;
   }
   if (req.method === "GET" && p === "/hub/catalog") {
