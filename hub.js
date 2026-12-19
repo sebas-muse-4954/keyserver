@@ -43,10 +43,22 @@
 //   (nunca dentro del JSON del catálogo) y se sirve en GET
 //   /hub/photo?id= con caché larga. Likes y comentarios viven en
 //   hub_social {likes:{appId:[correo...]}, comments:{appId:[...]}};
-//   un like por cuenta (toggle), comentarios máx 300 caracteres sin
-//   HTML y anti-spam 5/minuto por cuenta. Publicar/editar acepta
-//   photoBase64 (JPEG/PNG/WebP, máx 500 KB, magic bytes) y el admin
-//   modera con GET/DELETE /hub/admin/comments.
+//   un like por cuenta (toggle), comentarios máx 20 caracteres sin
+//   HTML, UNO por cuenta por entrada (409 ya_comentaste; si borra el
+//   suyo puede comentar otra vez) y anti-spam 3/minuto por cuenta.
+//   Publicar/editar acepta photoBase64 (JPEG/PNG/WebP, máx 500 KB,
+//   magic bytes) y el admin modera con GET/DELETE /hub/admin/comments.
+//   GET /hub/announcements -> {ok, free:{enabled,title,body},
+//   vip:{...}} público (sin secretos, con rate limit); el texto vive
+//   en Supabase config hub_announcements y si no existe salen los
+//   defaults de ANNOUNCEMENT_DEFAULTS. El admin lo lee/guarda con
+//   GET/POST /hub/admin/announcements (título máx 80, cuerpo máx
+//   400, sin HTML).
+//   POST /hub/free-key -> key gratis de 7 horas (durationMinutes
+//   420, maxUsers 1) para la cuenta verificada, UNA sola vez por
+//   cuenta Y por HWID para siempre (registro en hub_free_keys
+//   {byEmail, byHwid}); la key se crea en hub_vip_keys y se canjea
+//   normal en /hub/access. Segunda vez: 409 key_gratis_ya_usada.
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -1044,8 +1056,8 @@ async function mergedCatalog() {
 const MAX_PHOTO_BYTES = 500 * 1024;
 const MAX_COMMENTS_STORED = 1000;
 const COMMENTS_RETURNED = 200;
-const COMMENT_MAX_CHARS = 300;
-const COMMENTS_PER_MINUTE = 5;
+const COMMENT_MAX_CHARS = 20;
+const COMMENTS_PER_MINUTE = 3;
 
 // Valida una foto en base64 (sin prefijo data:): tamaño decodificado
 // máx 500 KB y magic bytes de JPEG, PNG o WebP. Devuelve
@@ -1484,6 +1496,11 @@ async function handleCommentCreate(payload) {
   if (!(await appExists(appId)))
     return { code: 404, body: { ok: false, error: "app_no_existe", message: "Esa app ya no existe." } };
   const social = await readSocial();
+  // Un solo comentario por cuenta por entrada: si ya tiene uno en
+  // esta entrada, primero tiene que borrarlo para escribir otro.
+  const existingList = Array.isArray(social.comments[appId]) ? social.comments[appId] : [];
+  if (existingList.some((c) => c && c.accountKey === user.email))
+    return { code: 409, body: { ok: false, error: "ya_comentaste", message: "Solo puedes dejar 1 comentario por entrada. Borra el tuyo si quieres escribir otro." } };
   // Anti-spam por cuenta en todas las apps, desde lo guardado
   // (vale entre instancias serverless, no solo en memoria).
   const now = Math.floor(Date.now() / 1000);
@@ -1579,6 +1596,168 @@ async function handleAdminCommentDelete(payload) {
   if (!(await saveSocial(social)))
     return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo borrar el comentario." } };
   return { code: 200, body: { ok: true, deleted: commentId, commentsCount: list.length } };
+}
+
+// ---- Anuncios por plan (FREE / de paga) ----
+// En Supabase config hub_announcements va {free:{enabled,title,
+// body}, vip:{...}}. Si no existe (o un campo viene raro) salen
+// estos defaults exactos, sin guardar nada.
+const ANNOUNCEMENT_DEFAULTS = {
+  free: {
+    enabled: true,
+    title: "Plan FREE",
+    body: "Con el plan FREE puedes generar una key de prueba de 7 horas, usar los bots FREE y disfrutar funciones limitadas. Este plan incluye anuncios.",
+  },
+  vip: {
+    enabled: true,
+    title: "Plan de paga",
+    body: "Tu plan de paga no tiene anuncios: tienes todas las funciones desbloqueadas y tu key sirve para todos los juegos.",
+  },
+};
+const ANNOUNCEMENT_TITLE_MAX = 80;
+const ANNOUNCEMENT_BODY_MAX = 400;
+
+// Limpia un anuncio guardado: campo raro cae al default de su plan.
+function cleanAnnouncement(raw, def) {
+  const a = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const title = typeof a.title === "string" ? a.title.trim() : "";
+  const body = typeof a.body === "string" ? a.body.trim() : "";
+  return {
+    enabled: typeof a.enabled === "boolean" ? a.enabled : def.enabled,
+    title: title && title.length <= ANNOUNCEMENT_TITLE_MAX && !hasHtml(title)
+      ? title : def.title,
+    body: body && body.length <= ANNOUNCEMENT_BODY_MAX && !hasHtml(body)
+      ? body : def.body,
+  };
+}
+
+async function readAnnouncements() {
+  const raw = await configGet("hub_announcements");
+  let parsed = null;
+  if (raw) {
+    try { parsed = JSON.parse(raw); } catch {}
+  }
+  const src = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? parsed : {};
+  return {
+    free: cleanAnnouncement(src.free, ANNOUNCEMENT_DEFAULTS.free),
+    vip: cleanAnnouncement(src.vip, ANNOUNCEMENT_DEFAULTS.vip),
+  };
+}
+
+// Público: siempre devuelve AMBOS planes ({ok, free, vip}), pida
+// el plan que pida la app con ?plan=free|vip.
+async function handleAnnouncements() {
+  const { free, vip } = await readAnnouncements();
+  return { code: 200, body: { ok: true, free, vip } };
+}
+
+// Guardar desde el admin: acepta {free:{enabled,title,body},
+// vip:{...}} completo o parcial (lo que no venga se queda como
+// está). Título máx 80, cuerpo máx 400, sin HTML; enabled booleano.
+async function handleAdminAnnouncementsSave(payload) {
+  const bad = (error, message) => ({ code: 400, body: { ok: false, error, message } });
+  if (!payload || typeof payload !== "object" || Array.isArray(payload))
+    return bad("bad_announcements", "Datos inválidos.");
+  if (payload.free === undefined && payload.vip === undefined)
+    return bad("bad_announcements", "Manda free y/o vip con enabled, title y body.");
+  const next = await readAnnouncements();
+  for (const plan of ["free", "vip"]) {
+    const raw = payload[plan];
+    if (raw === undefined) continue;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+      return bad("bad_announcements", "El anuncio " + plan + " debe ser un objeto.");
+    if (raw.enabled !== undefined) {
+      if (typeof raw.enabled !== "boolean")
+        return bad("bad_enabled", "enabled debe ser true o false.");
+      next[plan].enabled = raw.enabled;
+    }
+    if (raw.title !== undefined) {
+      const title = typeof raw.title === "string" ? raw.title.trim() : "";
+      if (!title || title.length > ANNOUNCEMENT_TITLE_MAX || hasHtml(title))
+        return bad("bad_title", "El título necesita de 1 a " + ANNOUNCEMENT_TITLE_MAX + " caracteres, sin HTML.");
+      next[plan].title = title;
+    }
+    if (raw.body !== undefined) {
+      const body = typeof raw.body === "string" ? raw.body.trim() : "";
+      if (!body || body.length > ANNOUNCEMENT_BODY_MAX || hasHtml(body))
+        return bad("bad_body", "El cuerpo necesita de 1 a " + ANNOUNCEMENT_BODY_MAX + " caracteres, sin HTML.");
+      next[plan].body = body;
+    }
+  }
+  if (!(await configSet("hub_announcements", JSON.stringify(next))))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar los anuncios." } };
+  return { code: 200, body: { ok: true, free: next.free, vip: next.vip } };
+}
+
+// ---- Key gratis de 7 horas ----
+// UNA por cuenta Y por HWID para siempre. El registro vive en
+// Supabase config hub_free_keys {byEmail:{correo:{hash,createdAt}},
+// byHwid:{hwid:correo}}; la key en sí se crea en hub_vip_keys
+// (durationMinutes 420, maxUsers 1) y se canjea normal en
+// /hub/access. En claro solo sale en esta respuesta.
+const FREE_KEY_DURATION_MINUTES = 420;
+
+async function readFreeKeys() {
+  const raw = await configGet("hub_free_keys");
+  const empty = { byEmail: {}, byHwid: {} };
+  if (!raw) return empty;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return {
+        byEmail: parsed.byEmail && typeof parsed.byEmail === "object" && !Array.isArray(parsed.byEmail)
+          ? parsed.byEmail : {},
+        byHwid: parsed.byHwid && typeof parsed.byHwid === "object" && !Array.isArray(parsed.byHwid)
+          ? parsed.byHwid : {},
+      };
+    }
+  } catch {}
+  return empty;
+}
+
+// Misma verificación que like/comentarios: firma, versión/control,
+// HWID y token de cuenta de ese teléfono.
+async function handleFreeKey(payload) {
+  const user = await resolveSocialUser(payload);
+  if (user.error) return user.error;
+  const registry = await readFreeKeys();
+  if (registry.byEmail[user.email] || registry.byHwid[user.hwid])
+    return { code: 409, body: { ok: false, error: "key_gratis_ya_usada", message: "Ya generaste tu key gratis de 7 horas. Es una por cuenta y teléfono." } };
+  const keys = await readVipKeys();
+  let key = newVipKey();
+  while (keys[vipKeyHash(key)]) key = newVipKey();
+  const hash = vipKeyHash(key);
+  const now = Math.floor(Date.now() / 1000);
+  keys[hash] = normalizeVipKey({
+    id: crypto.randomBytes(4).toString("hex"),
+    activa: true,
+    durationMinutes: FREE_KEY_DURATION_MINUTES,
+    maxUsers: 1,
+    users: [],
+    createdAt: now,
+    freeTrial: true,
+  });
+  if (!(await saveVipKeys(keys)))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo generar tu key gratis, intenta luego." } };
+  registry.byEmail[user.email] = { hash, createdAt: now };
+  registry.byHwid[user.hwid] = user.email;
+  if (!(await configSet("hub_free_keys", JSON.stringify(registry)))) {
+    // Sin registro no se queda la key suelta: se revierte.
+    delete keys[hash];
+    await saveVipKeys(keys);
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo generar tu key gratis, intenta luego." } };
+  }
+  return {
+    code: 200,
+    body: {
+      ok: true,
+      key,
+      durationMinutes: FREE_KEY_DURATION_MINUTES,
+      maxUsers: 1,
+      message: "Tu key gratis de 7 horas está lista. Cópiala y canjéala en el plan VIP.",
+    },
+  };
 }
 
 async function handlePublish(payload, ip) {
@@ -1965,6 +2144,59 @@ async function hubHandler(req, res, p, searchParams) {
     sendJson(res, code, body);
     return true;
   }
+  if (req.method === "GET" && p === "/hub/announcements") {
+    if (rateLimited("ann:" + ip, 120)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    // Público como /hub/control: son textos de anuncio, sin
+    // secretos. Devuelve ambos planes aunque venga ?plan=.
+    const { code, body } = await handleAnnouncements();
+    sendJson(res, code, body);
+    return true;
+  }
+  if (p === "/hub/admin/announcements" &&
+      (req.method === "GET" || req.method === "POST")) {
+    if (rateLimited("admc:" + ip, 60)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    if (!(await adminOk(req))) {
+      sendJson(res, 401, { ok: false, error: "unauthorized" });
+      return true;
+    }
+    if (req.method === "GET") {
+      const { code, body } = await handleAnnouncements();
+      sendJson(res, code, body);
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json", message: "Datos inválidos." });
+      return true;
+    }
+    const { code, body } = await handleAdminAnnouncementsSave(payload || {});
+    sendJson(res, code, body);
+    return true;
+  }
+  if (req.method === "POST" && p === "/hub/free-key") {
+    if (rateLimited("freekey:" + ip, 10)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited", message: "Vas muy rápido, espera un minuto." });
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json" });
+      return true;
+    }
+    const { code, body } = await handleFreeKey(payload || {});
+    sendJson(res, code, body);
+    return true;
+  }
   if (req.method === "POST" && p === "/hub/publish") {
     if (rateLimited("pub:" + ip, 5)) {
       sendJson(res, 429, {
@@ -1989,4 +2221,4 @@ async function hubHandler(req, res, p, searchParams) {
   return true;
 }
 
-module.exports = { hubHandler, handleCatalog, handlePublish, handleSession, handleAccess, handleLike, handleCommentsList, handleCommentCreate, handleCommentDelete, handleAdminCatalogUpdate, decodePhoto, tokenOk, tokenData, SEED, CATEGORIES };
+module.exports = { hubHandler, handleCatalog, handlePublish, handleSession, handleAccess, handleLike, handleCommentsList, handleCommentCreate, handleCommentDelete, handleAdminCatalogUpdate, handleAnnouncements, handleAdminAnnouncementsSave, handleFreeKey, decodePhoto, tokenOk, tokenData, SEED, CATEGORIES };
