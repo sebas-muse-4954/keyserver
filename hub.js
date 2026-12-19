@@ -35,7 +35,18 @@
 //                        /hub/access exige token de cuenta válido y el
 //                        plan FREE/VIP queda ligado a la cuenta.
 //   GET  /hub/catalog exige header x-hub-token válido: sin firma buena
-//                        el servidor no entrega contenido.
+//                        el servidor no entrega contenido. Cada app lleva
+//                        photoUrl, likes, likedByMe (header opcional
+//                        x-account-token) y commentsCount.
+//   Foto/likes/comentarios (X-DRIVE): la foto de cada entrada vive
+//   aparte en Supabase config hub_photos {entryId:{b64,mime,hash}}
+//   (nunca dentro del JSON del catálogo) y se sirve en GET
+//   /hub/photo?id= con caché larga. Likes y comentarios viven en
+//   hub_social {likes:{appId:[correo...]}, comments:{appId:[...]}};
+//   un like por cuenta (toggle), comentarios máx 300 caracteres sin
+//   HTML y anti-spam 5/minuto por cuenta. Publicar/editar acepta
+//   photoBase64 (JPEG/PNG/WebP, máx 500 KB, magic bytes) y el admin
+//   modera con GET/DELETE /hub/admin/comments.
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -95,13 +106,13 @@ function sendJson(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
-function readBody(req) {
+function readBody(req, maxBytes = 16384) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (c) => {
       size += c.length;
-      if (size > 16384) reject(new Error("body_too_big"));
+      if (size > maxBytes) reject(new Error("body_too_big"));
       else chunks.push(c);
     });
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
@@ -987,19 +998,175 @@ async function readHidden() {
   return [];
 }
 
-// Catálogo completo: semilla (menos ocultos) + publicados desde
-// VEXEL ADMIN (hub_catalog en Supabase). Cada entrada lleva source
-// para que el admin sepa cuáles son de ejemplo.
+// Ediciones del admin sobre entradas de la semilla: la semilla vive
+// en código, así que sus cambios se guardan como override por id en
+// Supabase config hub_catalog_overrides y se aplican al leer.
+async function readOverrides() {
+  const raw = await configGet("hub_catalog_overrides");
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return {};
+}
+
+// Catálogo completo: semilla (menos ocultos, con overrides del
+// admin) + publicados desde VEXEL ADMIN (hub_catalog en Supabase).
+// Cada entrada lleva source para que el admin sepa cuáles son de
+// ejemplo.
 async function mergedCatalog() {
-  const [published, hidden] = await Promise.all([readPublished(), readHidden()]);
+  const [published, hidden, overrides] = await Promise.all([
+    readPublished(), readHidden(), readOverrides(),
+  ]);
   const hiddenSet = new Set(hidden);
   const seed = SEED.map(cleanApp).filter(Boolean)
     .filter((a) => !hiddenSet.has(a.id))
-    .map((a) => ({ ...a, source: "seed" }));
+    .map((a) => {
+      const ov = overrides[a.id];
+      const merged = ov && typeof ov === "object"
+        ? cleanApp({ ...a, ...ov, id: a.id }) : null;
+      return { ...(merged || a), source: "seed" };
+    });
   const seen = new Set(seed.map((a) => a.id));
   const extra = published.filter((a) => !seen.has(a.id) && !hiddenSet.has(a.id))
     .map((a) => ({ ...a, source: "published" }));
   return [...seed, ...extra];
+}
+
+// ---- Foto, likes y comentarios (X-DRIVE) ----
+// La foto vive APARTE del catálogo: Supabase config hub_photos
+// {entryId:{b64,mime,hash}}. Likes/comentarios en hub_social
+// {likes:{appId:[correo...]}, comments:{appId:[{id,accountKey,
+// author,text,createdAt}]}}; la identidad siempre es el correo de
+// la cuenta verificada, nunca un correo mandado por el cliente.
+// Lectura-modificación-escritura como el resto del proyecto.
+const MAX_PHOTO_BYTES = 500 * 1024;
+const MAX_COMMENTS_STORED = 1000;
+const COMMENTS_RETURNED = 200;
+const COMMENT_MAX_CHARS = 300;
+const COMMENTS_PER_MINUTE = 5;
+
+// Valida una foto en base64 (sin prefijo data:): tamaño decodificado
+// máx 500 KB y magic bytes de JPEG, PNG o WebP. Devuelve
+// {b64 canónico, mime, hash} o {error: mensaje}.
+function decodePhoto(photoBase64) {
+  if (typeof photoBase64 !== "string")
+    return { error: "La foto debe venir en base64." };
+  const b64 = photoBase64.trim();
+  if (/^data:/i.test(b64))
+    return { error: "La foto va en base64 sin prefijo data:." };
+  if (!b64 || b64.length > Math.ceil(MAX_PHOTO_BYTES / 3) * 4 + 4 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(b64))
+    return { error: "La foto no es base64 válido o pasa de 500 KB." };
+  const buf = Buffer.from(b64, "base64");
+  if (!buf.length || buf.length > MAX_PHOTO_BYTES)
+    return { error: "La foto pasa de 500 KB." };
+  let mime = "";
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)
+    mime = "image/jpeg";
+  else if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 &&
+      buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d &&
+      buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a)
+    mime = "image/png";
+  else if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" &&
+      buf.toString("ascii", 8, 12) === "WEBP")
+    mime = "image/webp";
+  if (!mime)
+    return { error: "La foto debe ser JPEG, PNG o WebP." };
+  return {
+    b64: buf.toString("base64"),
+    mime,
+    hash: crypto.createHash("sha256").update(buf).digest("hex"),
+  };
+}
+
+async function readPhotos() {
+  const raw = await configGet("hub_photos");
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return {};
+}
+
+async function readSocial() {
+  const raw = await configGet("hub_social");
+  const empty = { likes: {}, comments: {} };
+  if (!raw) return empty;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return {
+        likes: parsed.likes && typeof parsed.likes === "object" && !Array.isArray(parsed.likes)
+          ? parsed.likes : {},
+        comments: parsed.comments && typeof parsed.comments === "object" && !Array.isArray(parsed.comments)
+          ? parsed.comments : {},
+      };
+    }
+  } catch {}
+  return empty;
+}
+
+function saveSocial(social) {
+  return configSet("hub_social", JSON.stringify(social));
+}
+
+// Identidad desde el header x-account-token opcional: el token lleva
+// correo + HWID firmados y se verifica contra el registro de
+// cuentas, igual que en los endpoints de cuenta. Sin token válido
+// devuelve null (likedByMe/mine salen false, sin error).
+async function resolveAccountByToken(accountToken) {
+  const td = accountTokenData(accountToken);
+  if (!td) return null;
+  return resolveAccount(accountToken, td.hwid);
+}
+
+// Agrega photoUrl/likes/likedByMe/commentsCount a cada entrada.
+// Entradas viejas sin foto ni social salen con "", 0, false, 0.
+async function decorateApps(apps, email) {
+  const [photos, social] = await Promise.all([readPhotos(), readSocial()]);
+  return apps.map((a) => {
+    const ph = photos[a.id];
+    const likesArr = Array.isArray(social.likes[a.id]) ? social.likes[a.id] : [];
+    const comments = Array.isArray(social.comments[a.id]) ? social.comments[a.id] : [];
+    return {
+      ...a,
+      photoUrl: ph && typeof ph.hash === "string" && ph.hash
+        ? "/hub/photo?id=" + encodeURIComponent(a.id) + "&v=" + ph.hash.slice(0, 8)
+        : "",
+      likes: likesArr.length,
+      likedByMe: !!email && likesArr.includes(email),
+      commentsCount: comments.length,
+    };
+  });
+}
+
+async function appExists(appId) {
+  const apps = await mergedCatalog();
+  return apps.some((a) => a.id === appId);
+}
+
+// Al eliminar una entrada se borran también su foto, likes,
+// comentarios y override de semilla (best-effort por pieza).
+async function cleanupEntryData(id) {
+  const photos = await readPhotos();
+  if (photos[id]) {
+    delete photos[id];
+    await configSet("hub_photos", JSON.stringify(photos));
+  }
+  const social = await readSocial();
+  if (social.likes[id] || social.comments[id]) {
+    delete social.likes[id];
+    delete social.comments[id];
+    await saveSocial(social);
+  }
+  const overrides = await readOverrides();
+  if (overrides[id]) {
+    delete overrides[id];
+    await configSet("hub_catalog_overrides", JSON.stringify(overrides));
+  }
 }
 
 function catalogCounts(apps) {
@@ -1012,15 +1179,15 @@ function catalogCounts(apps) {
   };
 }
 
-async function handleCatalog(plan) {
-  const apps = await mergedCatalog();
+async function handleCatalog(plan, email) {
+  const apps = await decorateApps(await mergedCatalog(), email || null);
   return { code: 200, body: { ok: true, plan: plan === "vip" ? "vip" : "free", apps, counts: catalogCounts(apps) } };
 }
 
 // ---- Admin de catálogo (VEXEL ADMIN): publicar/quitar directo ----
 // Solo con x-admin-secret. Validación igual de estricta que publish.
 async function handleAdminCatalogList() {
-  const apps = await mergedCatalog();
+  const apps = await decorateApps(await mergedCatalog(), null);
   const control = await readControl();
   return { code: 200, body: { ok: true, apps, counts: catalogCounts(apps), control } };
 }
@@ -1028,14 +1195,17 @@ async function handleAdminCatalogList() {
 async function handleAdminCatalogCreate(payload) {
   const bad = (error, message) => ({ code: 400, body: { ok: false, error, message } });
   const name = str(payload.name, 60);
-  const category = str(payload.category, 10);
+  const category = str(payload.category || payload.section, 10);
   const platform = str(payload.platform, 10) || "none";
   const plan = str(payload.plan, 10) || "free";
   const description = str(payload.description, 600);
   const version = str(payload.version, 20) || "1.0";
   const author = str(payload.author, 40) || "VEXEL APPS";
-  const sizeText = str(payload.sizeText, 30);
-  const downloadUrl = str(payload.downloadUrl, 500);
+  const sizeText = str(payload.sizeText, 30) ||
+    (typeof payload.size === "string" ? str(payload.size, 30) : "");
+  const size = typeof payload.size === "number" && payload.size >= 0
+    ? Math.floor(payload.size) : 0;
+  const downloadUrl = str(payload.downloadUrl || payload.url, 500);
   if (name.length < 3) return bad("bad_name", "El nombre necesita al menos 3 letras.");
   if (!CATEGORIES.includes(category)) return bad("bad_category", "Categoría inválida: bots, local u online.");
   if (!["whatsapp", "telegram", "none"].includes(platform)) return bad("bad_platform", "Plataforma inválida.");
@@ -1047,6 +1217,13 @@ async function handleAdminCatalogCreate(payload) {
     return bad("bad_url", "La URL debe ser vacía o https:// válida, sin javascript: ni data:.");
   if ([name, description, author, sizeText, downloadUrl].some(hasHtml))
     return bad("bad_content", "Sin HTML ni códigos raros en los textos.");
+  // Foto opcional: se valida antes de guardar nada.
+  let photo = null;
+  if (payload.photoBase64 !== undefined && payload.photoBase64 !== null &&
+      payload.photoBase64 !== "") {
+    photo = decodePhoto(payload.photoBase64);
+    if (photo.error) return bad("bad_photo", photo.error);
+  }
   const published = await readPublished();
   if (published.length >= 200) return { code: 429, body: { ok: false, error: "catalog_full", message: "Catálogo lleno." } };
   if (published.some((a) => a.name.toLowerCase() === name.toLowerCase() && a.category === category))
@@ -1054,15 +1231,149 @@ async function handleAdminCatalogCreate(payload) {
   const entry = cleanApp({
     id: "pub-" + crypto.randomBytes(6).toString("hex"),
     name, category, platform: platform === "none" ? "" : platform, plan,
-    description, version, author, sizeText, downloadUrl,
+    description, version, author, size, sizeText, downloadUrl,
     icon: category === "bots" ? (plan === "vip" ? "👑" : "🤖") : category === "local" ? "🎮" : "🌐",
     ...(downloadUrl ? {} : { note: "Próximamente" }),
   });
   published.push(entry);
   if (!(await configSet("hub_catalog", JSON.stringify(published))))
     return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar." } };
-  const apps = await mergedCatalog();
-  return { code: 200, body: { ok: true, entry: { ...entry, source: "published" }, apps, counts: catalogCounts(apps) } };
+  if (photo) {
+    const photos = await readPhotos();
+    photos[entry.id] = { b64: photo.b64, mime: photo.mime, hash: photo.hash };
+    if (!(await configSet("hub_photos", JSON.stringify(photos)))) {
+      // Sin foto no se queda la entrada a medias: se revierte.
+      const rollback = (await readPublished()).filter((a) => a.id !== entry.id);
+      await configSet("hub_catalog", JSON.stringify(rollback));
+      return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar la foto." } };
+    }
+  }
+  const apps = await decorateApps(await mergedCatalog(), null);
+  const decorated = apps.find((a) => a.id === entry.id) || { ...entry, source: "published" };
+  return { code: 200, body: { ok: true, entry: decorated, apps, counts: catalogCounts(apps) } };
+}
+
+// Editar una entrada (publicada o de la semilla vía override).
+// Campos opcionales: name, version, description, author, size
+// (número = bytes, texto = sizeText), url/downloadUrl, plan,
+// section/category, platform y photoBase64 (null o "" quita la
+// foto, ausente la deja). Devuelve la entry actualizada.
+async function handleAdminCatalogUpdate(payload) {
+  const bad = (error, message) => ({ code: 400, body: { ok: false, error, message } });
+  const id = str(payload.id, 60);
+  if (!id) return bad("bad_id", "Falta el id de la entrada.");
+  const fields = {};
+  if ("name" in payload) {
+    const name = str(payload.name, 60);
+    if (name.length < 3) return bad("bad_name", "El nombre necesita al menos 3 letras.");
+    if (hasHtml(name)) return bad("bad_content", "Sin HTML ni códigos raros en los textos.");
+    fields.name = name;
+  }
+  if ("version" in payload) {
+    const version = str(payload.version, 20);
+    if (!/^[0-9][0-9A-Za-z.\-]{0,19}$/.test(version))
+      return bad("bad_version", "Versión inválida, ejemplo: 1.0");
+    fields.version = version;
+  }
+  if ("description" in payload) {
+    const description = str(payload.description, 600);
+    if (description.length < 10)
+      return bad("bad_description", "La descripción necesita al menos 10 letras.");
+    if (hasHtml(description)) return bad("bad_content", "Sin HTML ni códigos raros en los textos.");
+    fields.description = description;
+  }
+  if ("author" in payload) {
+    const author = str(payload.author, 40);
+    if (!author) return bad("bad_author", "El autor no puede quedar vacío.");
+    if (hasHtml(author)) return bad("bad_content", "Sin HTML ni códigos raros en los textos.");
+    fields.author = author;
+  }
+  if ("size" in payload) {
+    if (typeof payload.size === "number" && payload.size >= 0)
+      fields.size = Math.floor(payload.size);
+    else if (typeof payload.size === "string" && !hasHtml(payload.size))
+      fields.sizeText = str(payload.size, 30);
+    else return bad("bad_size", "El tamaño debe ser un número de bytes o un texto corto.");
+  }
+  if ("sizeText" in payload) {
+    const sizeText = str(payload.sizeText, 30);
+    if (hasHtml(sizeText)) return bad("bad_content", "Sin HTML ni códigos raros en los textos.");
+    fields.sizeText = sizeText;
+  }
+  if ("url" in payload || "downloadUrl" in payload) {
+    const downloadUrl = str("url" in payload ? payload.url : payload.downloadUrl, 500);
+    if (downloadUrl !== "" && !validHttpsUrl(downloadUrl))
+      return bad("bad_url", "La URL debe ser vacía o https:// válida, sin javascript: ni data:.");
+    fields.downloadUrl = downloadUrl;
+    fields.note = downloadUrl ? "" : "Próximamente";
+  }
+  if ("plan" in payload) {
+    const plan = str(payload.plan, 10);
+    if (!["free", "vip"].includes(plan)) return bad("bad_plan", "Plan inválido: free o vip.");
+    fields.plan = plan;
+  }
+  if ("section" in payload || "category" in payload) {
+    const category = str("section" in payload ? payload.section : payload.category, 10);
+    if (!CATEGORIES.includes(category))
+      return bad("bad_category", "Categoría inválida: bots, local u online.");
+    fields.category = category;
+  }
+  if ("platform" in payload) {
+    const platform = str(payload.platform, 10) || "none";
+    if (!["whatsapp", "telegram", "none"].includes(platform))
+      return bad("bad_platform", "Plataforma inválida.");
+    fields.platform = platform === "none" ? "" : platform;
+  }
+  // Foto: ausente = dejar, null/"" = quitar, texto = reemplazar.
+  let photo = null;
+  let removePhoto = false;
+  if ("photoBase64" in payload) {
+    if (payload.photoBase64 === null || payload.photoBase64 === "") {
+      removePhoto = true;
+    } else {
+      photo = decodePhoto(payload.photoBase64);
+      if (photo.error) return bad("bad_photo", photo.error);
+    }
+  }
+
+  const published = await readPublished();
+  const idx = published.findIndex((a) => a.id === id);
+  const seedEntry = idx < 0 ? SEED.map(cleanApp).filter(Boolean).find((a) => a.id === id) : null;
+  if (idx < 0 && !seedEntry)
+    return { code: 404, body: { ok: false, error: "not_found", message: "Esa entrada ya no existe." } };
+  const all = await mergedCatalog();
+  // Estado actual ya con override aplicado (si es de la semilla).
+  const current = all.find((a) => a.id === id) ||
+    (idx >= 0 ? published[idx] : seedEntry);
+  const candidate = cleanApp({ ...current, ...fields, id });
+  if (!candidate) return bad("bad_entry", "La entrada quedaría inválida.");
+  if (candidate.category === "bots" && !candidate.platform)
+    return bad("bad_platform", "Un bot necesita plataforma: WhatsApp o Telegram.");
+  if (all.some((a) => a.id !== id &&
+      a.name.toLowerCase() === candidate.name.toLowerCase() &&
+      a.category === candidate.category))
+    return { code: 409, body: { ok: false, error: "duplicate", message: "Ya hay una entrada con ese nombre en esa sesión." } };
+
+  if (idx >= 0) {
+    published[idx] = candidate;
+    if (!(await configSet("hub_catalog", JSON.stringify(published))))
+      return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar." } };
+  } else {
+    const overrides = await readOverrides();
+    overrides[id] = { ...(overrides[id] || {}), ...fields };
+    if (!(await configSet("hub_catalog_overrides", JSON.stringify(overrides))))
+      return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar." } };
+  }
+  if (photo || removePhoto) {
+    const photos = await readPhotos();
+    if (removePhoto) delete photos[id];
+    else photos[id] = { b64: photo.b64, mime: photo.mime, hash: photo.hash };
+    if (!(await configSet("hub_photos", JSON.stringify(photos))))
+      return { code: 503, body: { ok: false, error: "storage_unavailable", message: "La entrada se guardó, pero el servidor no pudo guardar la foto." } };
+  }
+  const apps = await decorateApps(await mergedCatalog(), null);
+  const entry = apps.find((a) => a.id === id) || candidate;
+  return { code: 200, body: { ok: true, entry, apps, counts: catalogCounts(apps) } };
 }
 
 async function handleAdminCatalogDelete(id) {
@@ -1085,8 +1396,189 @@ async function handleAdminCatalogDelete(id) {
   } else {
     return { code: 404, body: { ok: false, error: "not_found", message: "Esa entrada ya no existe." } };
   }
-  const apps = await mergedCatalog();
+  // Con la entrada se van su foto, likes, comentarios y override.
+  await cleanupEntryData(cleanId);
+  const apps = await decorateApps(await mergedCatalog(), null);
   return { code: 200, body: { ok: true, removed: cleanId, apps, counts: catalogCounts(apps) } };
+}
+
+// ---- Like y comentarios de usuarios ----
+// Misma verificación que los demás endpoints de cuenta: firma del
+// APK, versión/control, HWID y token de cuenta de ese teléfono.
+async function resolveSocialUser(payload) {
+  const v = await validateDevice(payload);
+  if (v.error) return v;
+  const resolved = await resolveAccount(payload.accountToken, v.hwid);
+  if (!resolved)
+    return { error: { code: 401, body: { ok: false, error: "bad_account", message: "Primero entra con tu cuenta." } } };
+  return { ...v, email: resolved.email };
+}
+
+// UN like por cuenta: si ya dio like lo quita, si no lo pone.
+async function handleLike(payload) {
+  const user = await resolveSocialUser(payload);
+  if (user.error) return user.error;
+  const appId = str(payload.appId, 60);
+  if (!appId)
+    return { code: 400, body: { ok: false, error: "bad_app", message: "Falta la app." } };
+  if (!(await appExists(appId)))
+    return { code: 404, body: { ok: false, error: "app_no_existe", message: "Esa app ya no existe." } };
+  const social = await readSocial();
+  const arr = Array.isArray(social.likes[appId]) ? social.likes[appId] : [];
+  const at = arr.indexOf(user.email);
+  let liked;
+  if (at >= 0) {
+    arr.splice(at, 1);
+    liked = false;
+  } else {
+    arr.push(user.email);
+    liked = true;
+  }
+  social.likes[appId] = arr;
+  if (!(await saveSocial(social)))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar tu like." } };
+  return { code: 200, body: { ok: true, likes: arr.length, liked } };
+}
+
+function publicComment(c, email) {
+  return {
+    id: c.id,
+    author: maskEmail(c.author || c.accountKey || ""),
+    text: c.text,
+    createdAt: c.createdAt,
+    mine: !!email && c.accountKey === email,
+  };
+}
+
+async function handleCommentsList(appId, email) {
+  const cleanId = str(appId, 60);
+  if (!cleanId)
+    return { code: 400, body: { ok: false, error: "bad_app", message: "Falta la app." } };
+  if (!(await appExists(cleanId)))
+    return { code: 404, body: { ok: false, error: "app_no_existe", message: "Esa app ya no existe." } };
+  const social = await readSocial();
+  const comments = Array.isArray(social.comments[cleanId]) ? social.comments[cleanId] : [];
+  return {
+    code: 200,
+    body: {
+      ok: true,
+      appId: cleanId,
+      comments: comments.slice(-COMMENTS_RETURNED).map((c) => publicComment(c, email)),
+    },
+  };
+}
+
+async function handleCommentCreate(payload) {
+  const user = await resolveSocialUser(payload);
+  if (user.error) return user.error;
+  const appId = str(payload.appId, 60);
+  if (!appId)
+    return { code: 400, body: { ok: false, error: "bad_app", message: "Falta la app." } };
+  const text = typeof payload.text === "string" ? payload.text.trim() : "";
+  if (!text)
+    return { code: 400, body: { ok: false, error: "bad_text", message: "Escribe un comentario." } };
+  if (text.length > COMMENT_MAX_CHARS)
+    return { code: 400, body: { ok: false, error: "text_too_long", message: "El comentario pasa de " + COMMENT_MAX_CHARS + " caracteres." } };
+  if (/[<>]/.test(text))
+    return { code: 400, body: { ok: false, error: "bad_text", message: "Sin HTML en los comentarios." } };
+  if (!(await appExists(appId)))
+    return { code: 404, body: { ok: false, error: "app_no_existe", message: "Esa app ya no existe." } };
+  const social = await readSocial();
+  // Anti-spam por cuenta en todas las apps, desde lo guardado
+  // (vale entre instancias serverless, no solo en memoria).
+  const now = Math.floor(Date.now() / 1000);
+  let recent = 0;
+  for (const list of Object.values(social.comments)) {
+    if (!Array.isArray(list)) continue;
+    for (const c of list) {
+      if (c && c.accountKey === user.email && c.createdAt > now - 60) recent++;
+    }
+  }
+  if (recent >= COMMENTS_PER_MINUTE)
+    return { code: 429, body: { ok: false, error: "rate_limited", message: "Vas muy rápido: máximo " + COMMENTS_PER_MINUTE + " comentarios por minuto. Espera un poco." } };
+  const comment = {
+    id: crypto.randomBytes(6).toString("hex"),
+    accountKey: user.email,
+    author: user.email,
+    text,
+    createdAt: now,
+  };
+  const list = Array.isArray(social.comments[appId]) ? social.comments[appId] : [];
+  list.push(comment);
+  social.comments[appId] = list.slice(-MAX_COMMENTS_STORED);
+  if (!(await saveSocial(social)))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar tu comentario." } };
+  return {
+    code: 200,
+    body: {
+      ok: true,
+      comment: publicComment(comment, user.email),
+      commentsCount: social.comments[appId].length,
+    },
+  };
+}
+
+async function handleCommentDelete(payload) {
+  const user = await resolveSocialUser(payload);
+  if (user.error) return user.error;
+  const appId = str(payload.appId, 60);
+  const commentId = str(payload.commentId, 60);
+  if (!appId || !commentId)
+    return { code: 400, body: { ok: false, error: "bad_id", message: "Falta la app o el comentario." } };
+  const social = await readSocial();
+  const list = Array.isArray(social.comments[appId]) ? social.comments[appId] : [];
+  const idx = list.findIndex((c) => c && c.id === commentId);
+  if (idx < 0)
+    return { code: 404, body: { ok: false, error: "comment_no_existe", message: "Ese comentario ya no existe." } };
+  if (list[idx].accountKey !== user.email)
+    return { code: 403, body: { ok: false, error: "not_yours", message: "Solo puedes borrar tus propios comentarios." } };
+  list.splice(idx, 1);
+  social.comments[appId] = list;
+  if (!(await saveSocial(social)))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo borrar el comentario." } };
+  return { code: 200, body: { ok: true, deleted: commentId, commentsCount: list.length } };
+}
+
+// Moderación admin: autor sin enmascarar.
+async function handleAdminCommentsList(appId) {
+  const cleanId = str(appId, 60);
+  if (!cleanId)
+    return { code: 400, body: { ok: false, error: "bad_app", message: "Falta la app." } };
+  if (!(await appExists(cleanId)))
+    return { code: 404, body: { ok: false, error: "app_no_existe", message: "Esa app ya no existe." } };
+  const social = await readSocial();
+  const comments = Array.isArray(social.comments[cleanId]) ? social.comments[cleanId] : [];
+  return {
+    code: 200,
+    body: {
+      ok: true,
+      appId: cleanId,
+      comments: comments.slice(-500).map((c) => ({
+        id: c.id,
+        author: c.author || c.accountKey || "",
+        text: c.text,
+        createdAt: c.createdAt,
+        mine: false,
+      })),
+    },
+  };
+}
+
+async function handleAdminCommentDelete(payload) {
+  const appId = str(payload.appId, 60);
+  const commentId = str(payload.commentId, 60);
+  if (!appId || !commentId)
+    return { code: 400, body: { ok: false, error: "bad_id", message: "Falta la app o el comentario." } };
+  const social = await readSocial();
+  const list = Array.isArray(social.comments[appId]) ? social.comments[appId] : [];
+  const idx = list.findIndex((c) => c && c.id === commentId);
+  if (idx < 0)
+    return { code: 404, body: { ok: false, error: "comment_no_existe", message: "Ese comentario ya no existe." } };
+  list.splice(idx, 1);
+  social.comments[appId] = list;
+  if (!(await saveSocial(social)))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo borrar el comentario." } };
+  return { code: 200, body: { ok: true, deleted: commentId, commentsCount: list.length } };
 }
 
 async function handlePublish(payload, ip) {
@@ -1175,7 +1667,75 @@ async function hubHandler(req, res, p, searchParams) {
       sendJson(res, 401, { ok: false, error: "unauthorized" });
       return true;
     }
-    const { code, body } = await handleCatalog(td.plan);
+    // Identidad opcional para likedByMe; token malo = false, sin error.
+    let email = null;
+    if (req.headers["x-account-token"]) {
+      const resolved = await resolveAccountByToken(req.headers["x-account-token"]);
+      if (resolved) email = resolved.email;
+    }
+    const { code, body } = await handleCatalog(td.plan, email);
+    sendJson(res, code, body);
+    return true;
+  }
+  if (req.method === "GET" && p === "/hub/photo") {
+    if (rateLimited("photo:" + ip, 600)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    const id = str(searchParams ? searchParams.get("id") : "", 60);
+    const photos = id ? await readPhotos() : {};
+    const ph = photos[id];
+    if (!ph || typeof ph.b64 !== "string" ||
+        !["image/jpeg", "image/png", "image/webp"].includes(ph.mime)) {
+      sendJson(res, 404, { ok: false, error: "photo_no_existe" });
+      return true;
+    }
+    const buf = Buffer.from(ph.b64, "base64");
+    res.writeHead(200, {
+      "Content-Type": ph.mime,
+      "Content-Length": buf.length,
+      // La URL lleva ?v=<hash8>: si la foto cambia, cambia la URL.
+      "Cache-Control": "public, max-age=31536000, immutable",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(buf);
+    return true;
+  }
+  if ((req.method === "POST" && p === "/hub/like") ||
+      (p === "/hub/comments" &&
+        (req.method === "GET" || req.method === "POST" || req.method === "DELETE"))) {
+    if (rateLimited("social:" + ip, req.method === "GET" ? 120 : 60)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    if (req.method === "GET") {
+      // Como el catálogo: exige x-hub-token; la cuenta es opcional
+      // y solo marca mine.
+      const td = tokenData(req.headers["x-hub-token"]);
+      if (!td) {
+        sendJson(res, 401, { ok: false, error: "unauthorized" });
+        return true;
+      }
+      let email = null;
+      if (req.headers["x-account-token"]) {
+        const resolved = await resolveAccountByToken(req.headers["x-account-token"]);
+        if (resolved) email = resolved.email;
+      }
+      const { code, body } = await handleCommentsList(
+        searchParams ? searchParams.get("appId") : "", email);
+      sendJson(res, code, body);
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json" });
+      return true;
+    }
+    const handler = p === "/hub/like" ? handleLike
+      : req.method === "DELETE" ? handleCommentDelete : handleCommentCreate;
+    const { code, body } = await handler(payload || {});
     sendJson(res, code, body);
     return true;
   }
@@ -1351,12 +1911,57 @@ async function hubHandler(req, res, p, searchParams) {
     }
     let payload;
     try {
-      payload = JSON.parse(await readBody(req));
-    } catch {
-      sendJson(res, 400, { ok: false, error: "bad_json", message: "Datos inválidos." });
+      // Con foto en base64 (máx 500 KB) el cuerpo crece: límite amplio.
+      payload = JSON.parse(await readBody(req, 1200000));
+    } catch (e) {
+      if (e && e.message === "body_too_big") {
+        sendJson(res, 413, { ok: false, error: "body_too_big", message: "La foto es demasiado grande: máximo 500 KB." });
+      } else {
+        sendJson(res, 400, { ok: false, error: "bad_json", message: "Datos inválidos." });
+      }
       return true;
     }
     const { code, body } = await handleAdminCatalogCreate(payload || {});
+    sendJson(res, code, body);
+    return true;
+  }
+  if ((req.method === "POST" && p === "/hub/admin/catalog/update") ||
+      (p === "/hub/admin/comments" &&
+        (req.method === "GET" || req.method === "DELETE"))) {
+    if (rateLimited("admc:" + ip, 60)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    if (!(await adminOk(req))) {
+      sendJson(res, 401, { ok: false, error: "unauthorized" });
+      return true;
+    }
+    if (req.method === "GET") {
+      const { code, body } = await handleAdminCommentsList(
+        searchParams ? searchParams.get("appId") : "");
+      sendJson(res, code, body);
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req, 1200000));
+    } catch (e) {
+      if (e && e.message === "body_too_big") {
+        sendJson(res, 413, { ok: false, error: "body_too_big", message: "La foto es demasiado grande: máximo 500 KB." });
+      } else {
+        sendJson(res, 400, { ok: false, error: "bad_json", message: "Datos inválidos." });
+      }
+      return true;
+    }
+    payload = payload || {};
+    // Moderación también acepta appId/commentId por query.
+    if (p === "/hub/admin/comments" && searchParams) {
+      if (!payload.appId) payload.appId = searchParams.get("appId") || "";
+      if (!payload.commentId) payload.commentId = searchParams.get("commentId") || "";
+    }
+    const handler = p === "/hub/admin/comments"
+      ? handleAdminCommentDelete : handleAdminCatalogUpdate;
+    const { code, body } = await handler(payload);
     sendJson(res, code, body);
     return true;
   }
@@ -1384,4 +1989,4 @@ async function hubHandler(req, res, p, searchParams) {
   return true;
 }
 
-module.exports = { hubHandler, handleCatalog, handlePublish, handleSession, handleAccess, tokenOk, tokenData, SEED, CATEGORIES };
+module.exports = { hubHandler, handleCatalog, handlePublish, handleSession, handleAccess, handleLike, handleCommentsList, handleCommentCreate, handleCommentDelete, handleAdminCatalogUpdate, decodePhoto, tokenOk, tokenData, SEED, CATEGORIES };
