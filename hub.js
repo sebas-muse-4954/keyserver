@@ -1853,21 +1853,17 @@ async function handleAdminAdConfigSave(payload) {
   return { code: 200, body: { ok: true, smartlink } };
 }
 
-function webKeyIdentityHashes(payload, ip) {
-  const email = normalizeEmail(payload && payload.email);
-  const hwid = str(payload && payload.hwid, 128).toLowerCase();
+function webKeyIdentityHashes(email, hwid, ip) {
   const ipHash = crypto.createHash("sha256")
     .update("hub-web-key-id-v1|ip|" + String(ip || "?")).digest("hex");
-  const id = emailOk(email) && /^[a-z0-9._-]{4,128}$/.test(hwid)
-    ? crypto.createHash("sha256")
-        .update("hub-web-key-id-v1|" + email + "|" + hwid).digest("hex")
-    : ipHash;
-  return { id, ip: ipHash };
+  const id = crypto.createHash("sha256")
+    .update("hub-web-key-id-v1|" + email + "|" + hwid).digest("hex");
+  return { id, ip: ipHash, email, hwid };
 }
 
 function makeWebKeyToken(ids, step) {
   const payload = b64url(JSON.stringify({
-    t: "webkey", id: ids.id, ip: ids.ip, step,
+    t: "webkey", id: ids.id, ip: ids.ip, email: ids.email, hwid: ids.hwid, step,
     iat: Math.floor(Date.now() / 1000),
     n: crypto.randomBytes(8).toString("hex"),
   }));
@@ -1877,27 +1873,25 @@ function makeWebKeyToken(ids, step) {
 }
 
 function webKeyTokenData(token) {
-  if (!ADMIN_SECRET || typeof token !== "string" || token.length > 512) return null;
+  if (!ADMIN_SECRET || typeof token !== "string" || token.length > 1024) return null;
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const expected = b64url(crypto.createHmac("sha256", ADMIN_SECRET)
     .update("hub-web-key." + parts[0]).digest());
-  const a = Buffer.from(parts[1]);
-  const b = Buffer.from(expected);
+  const a = Buffer.from(parts[1]); const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
     const data = JSON.parse(Buffer.from(
       parts[0].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"));
     if (data.t !== "webkey") return null;
-    if (typeof data.id !== "string" || !/^[0-9a-f]{64}$/.test(data.id)) return null;
-    if (typeof data.ip !== "string" || !/^[0-9a-f]{64}$/.test(data.ip)) return null;
-    if (!Number.isInteger(data.step) || data.step < 0 ||
-        data.step > WEB_KEY_TOTAL_STEPS) return null;
+    if (!/^[0-9a-f]{64}$/.test(data.id || "")) return null;
+    if (!/^[0-9a-f]{64}$/.test(data.ip || "")) return null;
+    if (!emailOk(data.email || "")) return null;
+    if (!/^[0-9a-f]{64}$/.test(data.hwid || "")) return null;
+    if (!Number.isInteger(data.step) || data.step < 0 || data.step > WEB_KEY_TOTAL_STEPS) return null;
     if (!Number.isInteger(data.iat) || data.iat <= 0) return null;
     return data;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 async function readWebKeys() {
@@ -1910,24 +1904,47 @@ async function readWebKeys() {
   return {};
 }
 
-// Una cada 7 horas por persona: hub_web_keys guarda cuándo generó
-// por última vez. Se revisa la identidad (correo+HWID) y además el
-// hash de IP como respaldo, y al generar se registran ambas.
-function webKeyCooldownResponse(registry, ids) {
+// Una cada 7 horas por persona: identidad principal correo+HWID
+// (firmada desde la app), IP solo respaldo. Cruza registro web,
+// /hub/free-key y si ya tiene VIP/key activa sin vencer.
+async function webKeyBlock(registry, ids) {
   const now = Math.floor(Date.now() / 1000);
+  const free = await readFreeKeys();
+  const hwidOwner = free.byHwid[ids.hwid];
   const lastCreatedAt = Math.max(
     Number(registry[ids.id] && registry[ids.id].createdAt || 0),
-    Number(registry[ids.ip] && registry[ids.ip].createdAt || 0));
-  return freeKeyCooldownResponse(lastCreatedAt, now);
+    Number(registry[ids.ip] && registry[ids.ip].createdAt || 0),
+    Number(free.byEmail[ids.email] && free.byEmail[ids.email].createdAt || 0),
+    Number(hwidOwner && typeof hwidOwner === "object" && hwidOwner.createdAt || 0));
+  const cooldown = freeKeyCooldownResponse(lastCreatedAt, now);
+  if (cooldown) return cooldown;
+  const webExpiresAt = Math.max(
+    Number(registry[ids.id] && registry[ids.id].expiresAt || 0),
+    Number(registry[ids.ip] && registry[ids.ip].expiresAt || 0));
+  const accounts = await readAccounts();
+  const account = accounts[ids.email];
+  const vipExpiresAt = account && account.plan === "vip" ? Number(account.vipExpiresAt || 0) : 0;
+  const activeUntil = Math.max(webExpiresAt, vipExpiresAt);
+  if (activeUntil > now) {
+    const retryAfterSeconds = activeUntil - now;
+    return { code: 409, body: { ok: false, error: "key_gratis_en_espera",
+      retryAfterSeconds, nextAvailableAt: activeUntil,
+      message: "Ya tienes una key activa. " + freeKeyWaitMessage(retryAfterSeconds) } };
+  }
+  return null;
 }
 
 async function handleWebKeyStart(payload, ip) {
   if (!ADMIN_SECRET)
     return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no está listo, intenta luego." } };
-  const ids = webKeyIdentityHashes(payload, ip);
-  // Antes de hacerle ver los 5 anuncios: si aún no pasan 7 horas
-  // desde su última key, se le dice cuánto falta.
-  const cooldown = webKeyCooldownResponse(await readWebKeys(), ids);
+  // Identidad firmada desde la app (token de cuenta): recargar,
+  // otra pestaña o cambiar de IP/VPN no la pierde ni la salta.
+  const resolved = await resolveAccountByToken(payload && payload.accountToken);
+  if (!resolved)
+    return { code: 401, body: { ok: false, error: "identidad_invalida",
+      message: "Abre esta página desde el botón de la app X-DRIVE con tu cuenta." } };
+  const ids = webKeyIdentityHashes(resolved.email, resolved.account.hwid, ip);
+  const cooldown = await webKeyBlock(await readWebKeys(), ids);
   if (cooldown) return cooldown;
   const { smartlink } = await readAdConfig();
   return {
@@ -1956,7 +1973,7 @@ async function handleWebKeyStep(payload) {
     return { code: 400, body: { ok: false, error: "espera", retryAfterSeconds: WEB_KEY_WAIT_SECONDS - age, message: "Espera a que termine la cuenta atrás." } };
   if (age > WEB_KEY_TOKEN_MAX_SECONDS)
     return { code: 400, body: { ok: false, error: "token_expirado", message: "Pasó mucho tiempo: vuelve a empezar." } };
-  const cooldown = webKeyCooldownResponse(await readWebKeys(), data);
+  const cooldown = await webKeyBlock(await readWebKeys(), data);
   if (cooldown) return cooldown;
   const { smartlink } = await readAdConfig();
   const step = data.step + 1;
@@ -1983,7 +2000,7 @@ async function handleWebKeyGenerate(payload) {
   if (now - data.iat > WEB_KEY_TOKEN_MAX_SECONDS)
     return { code: 400, body: { ok: false, error: "token_expirado", message: "Pasó mucho tiempo: vuelve a empezar." } };
   const registry = await readWebKeys();
-  const cooldown = webKeyCooldownResponse(registry, data);
+  const cooldown = await webKeyBlock(registry, data);
   if (cooldown) return cooldown;
   const keys = await readVipKeys();
   let key = newVipKey();
@@ -2006,6 +2023,10 @@ async function handleWebKeyGenerate(payload) {
   };
   registry[data.id] = record;
   registry[data.ip] = record;
+  const freeRegistry = await readFreeKeys();
+  freeRegistry.byEmail[data.email] = { hash, createdAt: now };
+  freeRegistry.byHwid[data.hwid] = { email: data.email, createdAt: now };
+  await configSet("hub_free_keys", JSON.stringify(freeRegistry));
   if (!(await configSet("hub_web_keys", JSON.stringify(registry)))) {
     delete keys[hash];
     await saveVipKeys(keys);
@@ -2114,8 +2135,7 @@ function homePage() {
 
 const GENERAR_KEY_SCRIPT = `
 var params = new URLSearchParams(location.hash.replace(/^#/, ""));
-var email = params.get("e") || params.get("email") || "";
-var hwid = params.get("h") || params.get("hwid") || "";
+var accountToken = params.get("t") || "";
 var token = "";
 var smartlink = "";
 var completed = 0;
@@ -2128,11 +2148,9 @@ var countEl = document.getElementById("count");
 var barEl = document.getElementById("bar");
 var barFill = document.getElementById("barFill");
 var progressEl = document.getElementById("progress");
-if (email) {
-  var parts = email.split("@");
-  var masked = parts.length === 2 ? parts[0].charAt(0) + "***@" + parts[1] : email;
-  document.getElementById("identity").textContent = "Key para tu cuenta: " + masked;
-}
+document.getElementById("identity").textContent = accountToken
+  ? "Key para tu cuenta de X-DRIVE"
+  : "Abre esta página desde el botón de la app X-DRIVE.";
 function setStatus(text, isErr) {
   statusEl.textContent = text;
   statusEl.className = isErr ? "err" : "";
@@ -2166,20 +2184,34 @@ function alreadyUsed(message) {
   setStatus(message || "Podrás generar otra cuando pasen 7 horas desde tu última key.", true);
 }
 function countdownThen(done) {
-  countEl.style.display = "block";
-  barEl.style.display = "block";
-  var left = waitSeconds;
-  countEl.textContent = left;
-  barFill.style.width = "0%";
+  // El paso solo cuenta si la página estuvo oculta/sin foco al
+  // menos 8 s de los 10 (en la pestaña del anuncio). Regresar
+  // al instante pausa la cuenta con aviso.
+  countEl.style.display = "block"; barEl.style.display = "block";
+  var startedAt = Date.now(); var awayMs = 0;
+  var lastTick = Date.now(); var warned = false;
+  function away() { return document.hidden || !document.hasFocus(); }
+  function render() {
+    var elapsed = Date.now() - startedAt;
+    var leftMs = Math.max(10000 - elapsed, 8000 - awayMs, 0);
+    countEl.textContent = Math.ceil(leftMs / 1000);
+    barFill.style.width = Math.min(100, (awayMs / 8000) * 100) + "%";
+  }
+  render();
   var timer = setInterval(function () {
-    left -= 1;
-    barFill.style.width = Math.min(100, ((waitSeconds - left) / waitSeconds) * 100) + "%";
-    countEl.textContent = Math.max(0, left);
-    if (left <= 0) {
-      clearInterval(timer);
-      done();
+    var now = Date.now();
+    if (away()) awayMs += now - lastTick;
+    lastTick = now; render();
+    var elapsed = now - startedAt;
+    if (!away() && awayMs < 8000 && elapsed > 1500 && !warned) {
+      warned = true;
+      setStatus("Vuelve al anuncio, te faltan " + Math.ceil((8000 - awayMs) / 1000) + " s ahí para que cuente.", true);
     }
-  }, 1000);
+    if (away()) warned = false;
+    if (awayMs >= 8000 && elapsed >= 10000) {
+      clearInterval(timer); countEl.textContent = "0"; barFill.style.width = "100%"; done();
+    }
+  }, 250);
 }
 function finishStep() {
   postJson("/hub/web-key/step", { token: token }).then(function (r) {
@@ -2217,7 +2249,7 @@ adBtn.addEventListener("click", function () {
     if (win) {
       win.location.href = smartlink;
       setStatus("El anuncio " + (completed + 1) + "/" + totalSteps +
-        " se abrió en otra pestaña. Vuelve aquí y espera la cuenta atrás.");
+        " se abrió en otra pestaña. Quédate ahí 10 segundos y luego vuelve.");
     } else {
       statusEl.innerHTML = "";
       var a = document.createElement("a");
@@ -2233,7 +2265,7 @@ adBtn.addEventListener("click", function () {
     return;
   }
   setStatus("Preparando tus anuncios...");
-  postJson("/hub/web-key/start", { email: email, hwid: hwid }).then(function (r) {
+  postJson("/hub/web-key/start", { accountToken: accountToken }).then(function (r) {
     if (r.code === 409 && r.body && (r.body.error === "key_gratis_en_espera" || r.body.error === "key_gratis_ya_usada")) {
       if (win) win.close();
       alreadyUsed(r.body && r.body.message);
@@ -2300,7 +2332,7 @@ function generarKeyPage() {
     "<p id=\"identity\"></p>" +
     "<div class=\"steps\">" +
     "<div class=\"step\"><div class=\"num\">1</div><p><b>Ve 5 anuncios:</b> cada uno se abre en otra pestaña.</p></div>" +
-    "<div class=\"step\"><div class=\"num\">2</div><p><b>Espera 10 segundos</b> por anuncio, aquí con la cuenta atrás.</p></div>" +
+    "<div class=\"step\"><div class=\"num\">2</div><p><b>Quédate 10 segundos</b> en la pestaña del anuncio; si regresas antes, no cuenta.</p></div>" +
     "<div class=\"step\"><div class=\"num\">3</div><p><b>Genera tu key</b> de 7 horas y cópiala para canjearla en la app.</p></div>" +
     "</div>" +
     "<p id=\"progress\">Progreso: 0/5 anuncios</p>" +
