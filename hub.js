@@ -2354,13 +2354,14 @@ async function handlePublish(payload, ip) {
 async function hubHandler(req, res, p, searchParams) {
   const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "?").split(",")[0].trim();
   // Service worker de verificación de Monetag en la raíz pública.
-  if (req.method === "GET" && p === "/sw.js") {
+  if ((req.method === "GET" || req.method === "HEAD") && p === "/sw.js") {
     res.writeHead(200, {
       "Content-Type": "application/javascript; charset=utf-8",
+      "Content-Length": Buffer.byteLength(MONETAG_SW),
       "Cache-Control": "public, max-age=3600",
       "Service-Worker-Allowed": "/",
     });
-    res.end(MONETAG_SW);
+    res.end(req.method === "HEAD" ? undefined : MONETAG_SW);
     return true;
   }
   // Web pública X-DRIVE (raíz con meta Monetag + generador de keys).
