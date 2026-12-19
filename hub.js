@@ -55,10 +55,10 @@
 //   GET/POST /hub/admin/announcements (título máx 80, cuerpo máx
 //   400, sin HTML).
 //   POST /hub/free-key -> key gratis de 7 horas (durationMinutes
-//   420, maxUsers 1) para la cuenta verificada, UNA sola vez por
-//   cuenta Y por HWID para siempre (registro en hub_free_keys
+//   420, maxUsers 1) para la cuenta verificada, una cada 7 horas por
+//   cuenta Y por HWID (registro en hub_free_keys
 //   {byEmail, byHwid}); la key se crea en hub_vip_keys y se canjea
-//   normal en /hub/access. Segunda vez: 409 key_gratis_ya_usada.
+//   normal en /hub/access. Antes de 7 h: 409 key_gratis_en_espera.
 //   Web pública X-DRIVE: GET / (con meta de verificación Monetag) y
 //   GET /generar-key. Son 5 anuncios, 10 s de espera por paso
 //   impuesta en servidor: POST /hub/web-key/start {email,hwid} ->
@@ -67,10 +67,10 @@
 //   anterior y devuelve el token del paso siguiente;
 //   POST /hub/web-key/generate {token} solo tras el paso 5 crea la
 //   key de 7 horas (hub_vip_keys, durationMinutes 420, maxUsers 1).
-//   UNA sola vez por persona para siempre: registro permanente
+//   Una cada 7 horas por persona: registro con la última generación
 //   hub_web_keys por hash correo+HWID y hash de IP de respaldo; si
-//   ya generó, start/step/generate responden 409
-//   key_gratis_ya_usada. El SmartLink vive en hub_ad_config
+//   aún no pasan 7 h, start/step/generate responden 409
+//   key_gratis_en_espera con cuánto falta. El SmartLink vive en hub_ad_config
 //   {smartlink}, GET/POST /hub/admin/ad-config (adminOk, https).
 const crypto = require("crypto");
 const fs = require("fs");
@@ -1619,7 +1619,7 @@ const ANNOUNCEMENT_DEFAULTS = {
   free: {
     enabled: true,
     title: "Plan FREE",
-    body: "Con el plan FREE puedes generar una key de prueba de 7 horas, usar los bots FREE y disfrutar funciones limitadas. Este plan incluye anuncios.",
+    body: "Con el plan FREE puedes generar una key de 7 horas cada 7 horas viendo 5 anuncios, usar los bots FREE y disfrutar funciones limitadas. Este plan incluye anuncios.",
   },
   vip: {
     enabled: true,
@@ -1704,12 +1704,34 @@ async function handleAdminAnnouncementsSave(payload) {
 }
 
 // ---- Key gratis de 7 horas ----
-// UNA por cuenta Y por HWID para siempre. El registro vive en
+// Una cada 7 horas por cuenta Y por HWID. El registro vive en
 // Supabase config hub_free_keys {byEmail:{correo:{hash,createdAt}},
-// byHwid:{hwid:correo}}; la key en sí se crea en hub_vip_keys
+// byHwid:{hwid:{email,createdAt}}}; la key en sí se crea en hub_vip_keys
 // (durationMinutes 420, maxUsers 1) y se canjea normal en
 // /hub/access. En claro solo sale en esta respuesta.
 const FREE_KEY_DURATION_MINUTES = 420;
+const FREE_KEY_COOLDOWN_SECONDS = 7 * 60 * 60;
+
+function freeKeyWaitMessage(retryAfterSeconds) {
+  const totalMinutes = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return "Podrás generar otra en " + hours + " h " + minutes + " min.";
+}
+function freeKeyCooldownResponse(lastCreatedAt, now) {
+  const retryAfterSeconds = Math.max(0,
+    Number(lastCreatedAt || 0) + FREE_KEY_COOLDOWN_SECONDS - now);
+  if (!retryAfterSeconds) return null;
+  return {
+    code: 409,
+    body: {
+      ok: false, error: "key_gratis_en_espera",
+      retryAfterSeconds,
+      nextAvailableAt: now + retryAfterSeconds,
+      message: freeKeyWaitMessage(retryAfterSeconds),
+    },
+  };
+}
 
 async function readFreeKeys() {
   const raw = await configGet("hub_free_keys");
@@ -1735,8 +1757,16 @@ async function handleFreeKey(payload) {
   const user = await resolveSocialUser(payload);
   if (user.error) return user.error;
   const registry = await readFreeKeys();
-  if (registry.byEmail[user.email] || registry.byHwid[user.hwid])
-    return { code: 409, body: { ok: false, error: "key_gratis_ya_usada", message: "Ya generaste tu key gratis de 7 horas. Es una por cuenta y teléfono." } };
+  const now0 = Math.floor(Date.now() / 1000);
+  const hwidOwner = registry.byHwid[user.hwid];
+  const hwidEmail = typeof hwidOwner === "string" ? hwidOwner
+    : hwidOwner && typeof hwidOwner.email === "string" ? hwidOwner.email : "";
+  const lastCreatedAt = Math.max(
+    Number(registry.byEmail[user.email] && registry.byEmail[user.email].createdAt || 0),
+    Number(hwidOwner && typeof hwidOwner === "object" && hwidOwner.createdAt || 0),
+    Number(hwidEmail && registry.byEmail[hwidEmail] && registry.byEmail[hwidEmail].createdAt || 0));
+  const cooldown = freeKeyCooldownResponse(lastCreatedAt, now0);
+  if (cooldown) return cooldown;
   const keys = await readVipKeys();
   let key = newVipKey();
   while (keys[vipKeyHash(key)]) key = newVipKey();
@@ -1754,7 +1784,7 @@ async function handleFreeKey(payload) {
   if (!(await saveVipKeys(keys)))
     return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo generar tu key gratis, intenta luego." } };
   registry.byEmail[user.email] = { hash, createdAt: now };
-  registry.byHwid[user.hwid] = user.email;
+  registry.byHwid[user.hwid] = { email: user.email, createdAt: now };
   if (!(await configSet("hub_free_keys", JSON.stringify(registry)))) {
     // Sin registro no se queda la key suelta: se revierte.
     delete keys[hash];
@@ -1777,8 +1807,8 @@ async function handleFreeKey(payload) {
 // GET / lleva el meta de verificación de Monetag EXACTO en <head>.
 // El flujo web NO promete pago por ver: abre el SmartLink en otra
 // pestaña, espera 10 s por anuncio (el servidor lo exige con
-// token firmado por paso) y genera una key de 7 horas, una sola
-// vez por persona para siempre.
+// token firmado por paso) y genera una key de 7 horas, una cada
+// 7 horas por persona.
 const MONETAG_META = '<meta name="monetag" content="e4bca1e8f3cc2d0fb3ab4a37baee25ee">';
 // Zona Vignette de Monetag (12527739), formato estándar documentado.
 // Va en el <head> de las páginas públicas (/ y /generar-key).
@@ -1880,28 +1910,25 @@ async function readWebKeys() {
   return {};
 }
 
-// Una sola vez por persona PARA SIEMPRE: el registro hub_web_keys
-// nunca se poda. Se revisa la identidad (correo+HWID) y además el
+// Una cada 7 horas por persona: hub_web_keys guarda cuándo generó
+// por última vez. Se revisa la identidad (correo+HWID) y además el
 // hash de IP como respaldo, y al generar se registran ambas.
-function webKeyUsed(registry, ids) {
-  return Boolean(registry[ids.id] || registry[ids.ip]);
-}
-function webKeyUsedResponse() {
-  return {
-    code: 409,
-    body: {
-      ok: false, error: "key_gratis_ya_usada",
-      message: "Ya usaste tu key gratis. Es una sola vez por persona.",
-    },
-  };
+function webKeyCooldownResponse(registry, ids) {
+  const now = Math.floor(Date.now() / 1000);
+  const lastCreatedAt = Math.max(
+    Number(registry[ids.id] && registry[ids.id].createdAt || 0),
+    Number(registry[ids.ip] && registry[ids.ip].createdAt || 0));
+  return freeKeyCooldownResponse(lastCreatedAt, now);
 }
 
 async function handleWebKeyStart(payload, ip) {
   if (!ADMIN_SECRET)
     return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no está listo, intenta luego." } };
   const ids = webKeyIdentityHashes(payload, ip);
-  // Antes de hacerle ver los 5 anuncios: si ya generó, se le dice ya.
-  if (webKeyUsed(await readWebKeys(), ids)) return webKeyUsedResponse();
+  // Antes de hacerle ver los 5 anuncios: si aún no pasan 7 horas
+  // desde su última key, se le dice cuánto falta.
+  const cooldown = webKeyCooldownResponse(await readWebKeys(), ids);
+  if (cooldown) return cooldown;
   const { smartlink } = await readAdConfig();
   return {
     code: 200,
@@ -1929,7 +1956,8 @@ async function handleWebKeyStep(payload) {
     return { code: 400, body: { ok: false, error: "espera", retryAfterSeconds: WEB_KEY_WAIT_SECONDS - age, message: "Espera a que termine la cuenta atrás." } };
   if (age > WEB_KEY_TOKEN_MAX_SECONDS)
     return { code: 400, body: { ok: false, error: "token_expirado", message: "Pasó mucho tiempo: vuelve a empezar." } };
-  if (webKeyUsed(await readWebKeys(), data)) return webKeyUsedResponse();
+  const cooldown = webKeyCooldownResponse(await readWebKeys(), data);
+  if (cooldown) return cooldown;
   const { smartlink } = await readAdConfig();
   const step = data.step + 1;
   return {
@@ -1955,7 +1983,8 @@ async function handleWebKeyGenerate(payload) {
   if (now - data.iat > WEB_KEY_TOKEN_MAX_SECONDS)
     return { code: 400, body: { ok: false, error: "token_expirado", message: "Pasó mucho tiempo: vuelve a empezar." } };
   const registry = await readWebKeys();
-  if (webKeyUsed(registry, data)) return webKeyUsedResponse();
+  const cooldown = webKeyCooldownResponse(registry, data);
+  if (cooldown) return cooldown;
   const keys = await readVipKeys();
   let key = newVipKey();
   while (keys[vipKeyHash(key)]) key = newVipKey();
@@ -2079,7 +2108,7 @@ function homePage() {
     "<div class=\"feat\"><b>Juegos</b>Locales y en línea</div>" +
     "<div class=\"feat\"><b>7 horas</b>Key viendo 5 anuncios</div>" +
     "</div>" +
-    "<p class=\"note\">Genera tu key gratis viendo 5 anuncios y canjéala en la app X-DRIVE. Es una sola vez por persona.</p>",
+    "<p class=\"note\">Genera tu key gratis viendo 5 anuncios y canjéala en la app X-DRIVE. Puedes generar una cada 7 horas.</p>",
     "");
 }
 
@@ -2131,10 +2160,10 @@ function postJson(url, body) {
     return r.json().then(function (j) { return { code: r.status, body: j }; });
   });
 }
-function alreadyUsed() {
+function alreadyUsed(message) {
   adBtn.disabled = true;
   genBtn.disabled = true;
-  setStatus("Ya usaste tu key gratis. Es una sola vez por persona.", true);
+  setStatus(message || "Podrás generar otra cuando pasen 7 horas desde tu última key.", true);
 }
 function countdownThen(done) {
   countEl.style.display = "block";
@@ -2154,8 +2183,8 @@ function countdownThen(done) {
 }
 function finishStep() {
   postJson("/hub/web-key/step", { token: token }).then(function (r) {
-    if (r.code === 409 && r.body && r.body.error === "key_gratis_ya_usada") {
-      alreadyUsed();
+    if (r.code === 409 && r.body && (r.body.error === "key_gratis_en_espera" || r.body.error === "key_gratis_ya_usada")) {
+      alreadyUsed(r.body && r.body.message);
       return;
     }
     if (!r.body || !r.body.ok) {
@@ -2205,9 +2234,9 @@ adBtn.addEventListener("click", function () {
   }
   setStatus("Preparando tus anuncios...");
   postJson("/hub/web-key/start", { email: email, hwid: hwid }).then(function (r) {
-    if (r.code === 409 && r.body && r.body.error === "key_gratis_ya_usada") {
+    if (r.code === 409 && r.body && (r.body.error === "key_gratis_en_espera" || r.body.error === "key_gratis_ya_usada")) {
       if (win) win.close();
-      alreadyUsed();
+      alreadyUsed(r.body && r.body.message);
       return;
     }
     if (!r.body || !r.body.ok) {
@@ -2238,8 +2267,8 @@ genBtn.addEventListener("click", function () {
       setStatus(r.body.message || "Tu key de 7 horas está lista.");
       return;
     }
-    if (r.code === 409 && r.body && r.body.error === "key_gratis_ya_usada") {
-      alreadyUsed();
+    if (r.code === 409 && r.body && (r.body.error === "key_gratis_en_espera" || r.body.error === "key_gratis_ya_usada")) {
+      alreadyUsed(r.body && r.body.message);
       return;
     }
     genBtn.disabled = false;
@@ -2267,7 +2296,7 @@ function generarKeyPage() {
   return webPage("Generar key — X-DRIVE",
     "<div class=\"logo\">X</div>" +
     "<h1>Key de <span>7 horas</span></h1>" +
-    "<p class=\"sub\">Ve 5 anuncios y genera tu key de X-DRIVE. Es una sola vez por persona.</p>" +
+    "<p class=\"sub\">Ve 5 anuncios y genera tu key de X-DRIVE. Puedes generar una cada 7 horas.</p>" +
     "<p id=\"identity\"></p>" +
     "<div class=\"steps\">" +
     "<div class=\"step\"><div class=\"num\">1</div><p><b>Ve 5 anuncios:</b> cada uno se abre en otra pestaña.</p></div>" +
@@ -2285,7 +2314,7 @@ function generarKeyPage() {
     "<input id=\"keyBox\" readonly value=\"\">" +
     "<button class=\"btn ghost\" id=\"copyBtn\" type=\"button\">Copiar key</button>" +
     "</div>" +
-    "<p class=\"note\">Una sola vez por persona: tu key gratis de 7 horas se genera una única vez.</p>",
+    "<p class=\"note\">Una cada 7 horas: cuando pase ese tiempo desde tu última key, puedes ver los 5 anuncios y generar otra.</p>",
     GENERAR_KEY_SCRIPT);
 }
 
