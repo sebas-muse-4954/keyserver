@@ -1780,6 +1780,10 @@ async function handleFreeKey(payload) {
 // token firmado por paso) y genera una key de 7 horas, una sola
 // vez por persona para siempre.
 const MONETAG_META = '<meta name="monetag" content="e4bca1e8f3cc2d0fb3ab4a37baee25ee">';
+// Zona Vignette de Monetag (12527739), formato estándar documentado.
+// Va en el <head> de las páginas públicas (/ y /generar-key).
+const MONETAG_VIGNETTE =
+  "<script>(function(s){s.dataset.zone='12527739',s.src='https://n6wxm.com/vignette.min.js'})([document.documentElement, document.body].filter(Boolean).pop().appendChild(document.createElement('script')))</script>";
 // Service worker de verificación de Monetag, contenido EXACTO del
 // archivo descargado del panel (sw.js en la raíz del repo, 156 bytes).
 // Se sirve en GET /sw.js para el método «Uploading file».
@@ -2055,6 +2059,7 @@ function webPage(title, bodyHtml, scriptHtml) {
     "<meta charset=\"utf-8\">\n" +
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" +
     MONETAG_META + "\n" +
+    MONETAG_VIGNETTE + "\n" +
     "<title>" + title + "</title>\n" +
     "<meta name=\"description\" content=\"X-DRIVE: bots, juegos locales y juegos en línea. Genera tu key de 7 horas.\">\n" +
     "<style>" + WEB_CSS + "</style>\n</head>\n<body>\n" +
