@@ -1780,6 +1780,16 @@ async function handleFreeKey(payload) {
 // token firmado por paso) y genera una key de 7 horas, una sola
 // vez por persona para siempre.
 const MONETAG_META = '<meta name="monetag" content="e4bca1e8f3cc2d0fb3ab4a37baee25ee">';
+// Service worker de verificación de Monetag, contenido EXACTO del
+// archivo descargado del panel (sw.js en la raíz del repo, 156 bytes).
+// Se sirve en GET /sw.js para el método «Uploading file».
+const MONETAG_SW =
+  "self.options = {\n" +
+  '    "domain": "5gvci.com",\n' +
+  '    "zoneId": 12527676\n' +
+  "}\n" +
+  'self.lary = ""\n' +
+  "importScripts('https://5gvci.com/act/files/service-worker.min.js?r=sw')\n";
 const AD_CONFIG_DEFAULTS = { smartlink: "https://uplcm.com/4/12527677" };
 const WEB_KEY_WAIT_SECONDS = 10;
 const WEB_KEY_TOTAL_STEPS = 5;
@@ -2343,6 +2353,16 @@ async function handlePublish(payload, ip) {
 
 async function hubHandler(req, res, p, searchParams) {
   const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "?").split(",")[0].trim();
+  // Service worker de verificación de Monetag en la raíz pública.
+  if (req.method === "GET" && p === "/sw.js") {
+    res.writeHead(200, {
+      "Content-Type": "application/javascript; charset=utf-8",
+      "Cache-Control": "public, max-age=3600",
+      "Service-Worker-Allowed": "/",
+    });
+    res.end(MONETAG_SW);
+    return true;
+  }
   // Web pública X-DRIVE (raíz con meta Monetag + generador de keys).
   if (req.method === "GET" && (p === "/" || p === "/generar-key")) {
     if (rateLimited("web:" + ip, 120)) {
