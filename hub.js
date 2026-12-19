@@ -17,8 +17,9 @@
 //                        hash en Supabase), registra el HWID y devuelve
 //                        token con plan. Sin firma buena no hay acceso.
 //   POST /hub/admin/vip-password -> cambia la contraseña VIP (hash).
-//   POST /hub/admin/vip-keys -> genera keys VIP individuales (1|5|10);
-//                        en claro solo en esta respuesta, guardadas como hash.
+//   POST /hub/admin/vip-keys -> genera keys VIP individuales (1|5|10,
+//                        days 0..3650, 0 = sin vencimiento); en claro
+//                        solo en esta respuesta, guardadas como hash.
 //   GET  /hub/admin/vip-keys -> lista keys (id, estado, correo, HWID).
 //   POST /hub/admin/vip-keys/disable -> desactiva una key por id.
 //                        /hub/access canjea keys individuales (una vez,
@@ -388,18 +389,37 @@ async function saveVipKeys(keys) {
   return configSet("hub_vip_keys", JSON.stringify(keys));
 }
 
+// Días de vigencia de una key: entero 0..3650; 0 = sin vencimiento.
+// Keys viejas sin days caen a 0 (sin vencimiento).
+function vipKeyDays(rec) {
+  return rec && Number.isInteger(rec.days) && rec.days >= 0 && rec.days <= 3650
+    ? rec.days
+    : 0;
+}
+function vipKeyExpiresAt(rec) {
+  return rec && Number.isInteger(rec.expiresAt) && rec.expiresAt > 0
+    ? rec.expiresAt
+    : 0;
+}
+
 // Vista pública de una key para el admin: sin el hash.
 function vipKeyItem(rec) {
   const correo = typeof rec.correo === "string" ? rec.correo : "";
+  const expiresAt = vipKeyExpiresAt(rec);
+  const now = Math.floor(Date.now() / 1000);
   return {
     id: rec.id || "",
     activa: rec.activa !== false,
-    estado: rec.activa === false ? "inactiva" : correo ? "canjeada" : "activa",
+    estado: rec.activa === false ? "inactiva"
+      : correo && expiresAt > 0 && expiresAt <= now ? "vencida"
+      : correo ? "canjeada" : "activa",
     correo,
     hwid: typeof rec.hwid === "string" ? rec.hwid : "",
     uid: typeof rec.uid === "string" ? rec.uid : "",
     createdAt: rec.createdAt || 0,
     redeemedAt: rec.redeemedAt || 0,
+    days: vipKeyDays(rec),
+    expiresAt,
   };
 }
 
@@ -407,6 +427,9 @@ async function handleAdminVipKeysCreate(payload) {
   const count = payload ? payload.count : null;
   if (![1, 5, 10].includes(count))
     return { code: 400, body: { ok: false, error: "bad_count", message: "Genera 1, 5 o 10 keys." } };
+  const days = payload && payload.days !== undefined ? payload.days : 0;
+  if (!Number.isInteger(days) || days < 0 || days > 3650)
+    return { code: 400, body: { ok: false, error: "bad_days", message: "Los días deben ser un entero entre 0 y 3650 (0 = sin vencimiento)." } };
   const keys = await readVipKeys();
   const now = Math.floor(Date.now() / 1000);
   const plain = [];
@@ -422,6 +445,8 @@ async function handleAdminVipKeysCreate(payload) {
       uid: "",
       createdAt: now,
       redeemedAt: 0,
+      days,
+      expiresAt: 0,
     };
     keys[vipKeyHash(key)] = rec;
     plain.push(key);
@@ -456,9 +481,11 @@ async function handleAdminVipKeysDisable(payload) {
 }
 
 // Canje de key individual en /hub/access. Devuelve:
-//   {ok:true} canjeada o re-entrada de la misma cuenta
-//   {error:"key_inactiva"|"key_ya_canjeada"} key conocida pero no sirve
+//   {ok:true, days, expiresAt} canjeada o re-entrada de la misma cuenta
+//   {error:"key_inactiva"|"key_ya_canjeada"|"key_vencida"} no sirve
 //   null si lo escrito no es una key conocida (la app prueba Firestore)
+// El vencimiento corre desde el primer canje: expiresAt =
+// redeemedAt + days*86400 (days=0 o key vieja sin days: sin vencimiento).
 async function redeemVipKey(written, email, hwid) {
   if (typeof written !== "string" || written.length < 1 || written.length > 128)
     return null;
@@ -467,17 +494,29 @@ async function redeemVipKey(written, email, hwid) {
   const rec = keys[hash];
   if (!rec) return null;
   if (rec.activa === false) return { error: "key_inactiva" };
+  const days = vipKeyDays(rec);
   const correo = typeof rec.correo === "string" ? rec.correo : "";
   if (correo) {
-    if (correo === email && rec.hwid === hwid) return { ok: true };
-    return { error: "key_ya_canjeada" };
+    if (correo !== email || rec.hwid !== hwid)
+      return { error: "key_ya_canjeada" };
+    let expiresAt = vipKeyExpiresAt(rec);
+    if (!expiresAt && days > 0 && Number.isInteger(rec.redeemedAt) && rec.redeemedAt > 0) {
+      expiresAt = rec.redeemedAt + days * 86400;
+      rec.expiresAt = expiresAt;
+      if (!(await saveVipKeys(keys))) return { error: "storage_unavailable" };
+    }
+    if (expiresAt > 0 && expiresAt <= Math.floor(Date.now() / 1000))
+      return { error: "key_vencida" };
+    return { ok: true, days, expiresAt };
   }
   rec.correo = email;
   rec.hwid = hwid;
   rec.uid = typeof rec.uid === "string" ? rec.uid : "";
   rec.redeemedAt = Math.floor(Date.now() / 1000);
+  rec.days = days;
+  rec.expiresAt = days > 0 ? rec.redeemedAt + days * 86400 : 0;
   if (!(await saveVipKeys(keys))) return { error: "storage_unavailable" };
-  return { ok: true };
+  return { ok: true, days, expiresAt: rec.expiresAt };
 }
 
 const MAX_DEVICES = 500;
@@ -695,7 +734,15 @@ async function handleAccountMe(payload) {
     return { code: 401, body: { ok: false, error: "bad_account", message: "Tu sesión ya no es válida. Entra con tu cuenta." } };
   resolved.account.lastSeen = Math.floor(Date.now() / 1000);
   await saveAccounts(resolved.accounts);
-  return { code: 200, body: { ok: true, email: resolved.email, plan: resolved.account.plan === "vip" ? "vip" : "free" } };
+  const plan = resolved.account.plan === "vip" ? "vip" : "free";
+  return { code: 200, body: {
+    ok: true,
+    email: resolved.email,
+    plan,
+    vipExpiresAt: plan === "vip" && Number.isInteger(resolved.account.vipExpiresAt) && resolved.account.vipExpiresAt > 0
+      ? resolved.account.vipExpiresAt : 0,
+    viaKey: plan === "vip" && resolved.account.viaKey === true,
+  } };
 }
 
 // Acceso: el servidor verifica firma, control, cuenta, plan y (VIP)
@@ -712,6 +759,8 @@ async function handleAccess(payload) {
   if (!resolved)
     return { code: 401, body: { ok: false, error: "bad_account", message: "Primero entra con tu cuenta." } };
   let viaKey = false;
+  let vipDays = 0;
+  let vipExpiresAt = 0;
   if (plan === "vip" && !(await vipPasswordOk(payload.password))) {
     // No es la contraseña compartida: probar key individual.
     const redeemed = await redeemVipKey(payload.password, resolved.email, v.hwid);
@@ -721,18 +770,26 @@ async function handleAccess(payload) {
       return { code: 403, body: { ok: false, error: "key_inactiva", message: "Esa key ya no está activa." } };
     if (redeemed.error === "key_ya_canjeada")
       return { code: 403, body: { ok: false, error: "key_ya_canjeada", message: "Esa key ya fue canjeada por otra cuenta." } };
+    if (redeemed.error === "key_vencida")
+      return { code: 403, body: { ok: false, error: "key_vencida", message: "Tu key VIP ya venció." } };
     if (redeemed.error)
       return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo canjear la key, intenta luego." } };
     viaKey = true;
+    vipDays = Number.isInteger(redeemed.days) ? redeemed.days : 0;
+    vipExpiresAt = Number.isInteger(redeemed.expiresAt) && redeemed.expiresAt > 0
+      ? redeemed.expiresAt : 0;
   }
-  // El plan queda ligado a la cuenta.
+  // El plan queda ligado a la cuenta, con su vencimiento VIP
+  // (0 = sin vencimiento; en FREE siempre 0).
   resolved.account.plan = plan;
+  resolved.account.vipExpiresAt = plan === "vip" ? vipExpiresAt : 0;
+  resolved.account.viaKey = plan === "vip" && viaKey;
   resolved.account.lastSeen = Math.floor(Date.now() / 1000);
   resolved.account.model = v.model;
   await saveAccounts(resolved.accounts);
   await registerDevice(v.hwid, plan, v.model, v.versionCode);
   const { token, exp } = makeToken(v.versionCode, plan, v.hwid);
-  return { code: 200, body: { ok: true, token, exp, plan, email: resolved.email, viaKey } };
+  return { code: 200, body: { ok: true, token, exp, plan, email: resolved.email, viaKey, vipDays, vipExpiresAt } };
 }
 
 // Actualización parcial del control con validación estricta.
