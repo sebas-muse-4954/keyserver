@@ -17,13 +17,16 @@
 //                        hash en Supabase), registra el HWID y devuelve
 //                        token con plan. Sin firma buena no hay acceso.
 //   POST /hub/admin/vip-password -> cambia la contraseña VIP (hash).
-//   POST /hub/admin/vip-keys -> genera keys VIP individuales (1|5|10,
-//                        days 0..3650, 0 = sin vencimiento); en claro
-//                        solo en esta respuesta, guardadas como hash.
-//   GET  /hub/admin/vip-keys -> lista keys (id, estado, correo, HWID).
-//   POST /hub/admin/vip-keys/disable -> desactiva una key por id.
-//                        /hub/access canjea keys individuales (una vez,
-//                        amarradas a correo + HWID de la cuenta).
+//   POST /hub/admin/vip-keys -> genera keys VIP flexibles (1|5|10,
+//                        durationMinutes 0 = sin vencimiento o days
+//                        legacy, maxUsers 0 = infinita o 1..999); en
+//                        claro solo en esta respuesta, como hash.
+//   GET  /hub/admin/vip-keys -> lista keys (id, estado, duración,
+//                        límite, usuarios que canjearon).
+//   POST /hub/admin/vip-keys/disable -> da de baja una key por id.
+//   POST /hub/admin/vip-keys/delete  -> elimina la key del registro.
+//                        /hub/access canjea keys: cada correo+HWID
+//                        ocupa un cupo y vence por su cuenta.
 //   POST /hub/account/register -> crea cuenta (correo + contraseña),
 //                        UNA cuenta por teléfono (HWID) y un teléfono
 //                        por cuenta. Contraseña solo hash scrypt con sal.
@@ -389,37 +392,109 @@ async function saveVipKeys(keys) {
   return configSet("hub_vip_keys", JSON.stringify(keys));
 }
 
-// Días de vigencia de una key: entero 0..3650; 0 = sin vencimiento.
-// Keys viejas sin days caen a 0 (sin vencimiento).
-function vipKeyDays(rec) {
-  return rec && Number.isInteger(rec.days) && rec.days >= 0 && rec.days <= 3650
-    ? rec.days
-    : 0;
+// Keys flexibles (X-DRIVE): cada registro guarda durationMinutes
+// (0 = sin vencimiento; days legacy se convierte a minutos),
+// maxUsers (0 = infinita, 1..999) y users[] con un canje por
+// correo+HWID: {correo, hwid, uid, redeemedAt, expiresAt} donde
+// expiresAt es epoch en segundos o null si no vence. El vencimiento
+// de cada usuario corre desde SU canje. Keys viejas de un solo
+// usuario (correo/hwid/uid/days/expiresAt) se migran en lectura a
+// users[] con maxUsers=1; los campos viejos se siguen espejando del
+// primer usuario para lectores anteriores.
+const MAX_DURATION_MINUTES = 3650 * 24 * 60;
+
+function vipKeyDurationMinutes(rec) {
+  if (rec && Number.isInteger(rec.durationMinutes) &&
+      rec.durationMinutes >= 0 && rec.durationMinutes <= MAX_DURATION_MINUTES)
+    return rec.durationMinutes;
+  if (rec && Number.isInteger(rec.days) && rec.days >= 0 && rec.days <= 3650)
+    return rec.days * 24 * 60;
+  return 0;
 }
-function vipKeyExpiresAt(rec) {
-  return rec && Number.isInteger(rec.expiresAt) && rec.expiresAt > 0
-    ? rec.expiresAt
-    : 0;
+function vipKeyMaxUsers(rec) {
+  return rec && Number.isInteger(rec.maxUsers) &&
+    rec.maxUsers >= 0 && rec.maxUsers <= 999 ? rec.maxUsers : 1;
+}
+function cleanVipKeyUser(u) {
+  if (!u || typeof u !== "object") return null;
+  const correo = typeof u.correo === "string" ? u.correo : "";
+  if (!correo) return null;
+  return {
+    correo,
+    hwid: typeof u.hwid === "string" ? u.hwid : "",
+    uid: typeof u.uid === "string" ? u.uid : "",
+    redeemedAt: Number.isInteger(u.redeemedAt) && u.redeemedAt > 0 ? u.redeemedAt : 0,
+    expiresAt: Number.isInteger(u.expiresAt) && u.expiresAt > 0 ? u.expiresAt : null,
+  };
+}
+// Normaliza un registro (nuevo o viejo) al modelo flexible, en el
+// mismo objeto. No guarda nada: quien quiera persistir la migración
+// llama saveVipKeys después.
+function normalizeVipKey(rec) {
+  rec.durationMinutes = vipKeyDurationMinutes(rec);
+  rec.maxUsers = vipKeyMaxUsers(rec);
+  let users = Array.isArray(rec.users)
+    ? rec.users.map(cleanVipKeyUser).filter(Boolean) : [];
+  if (!users.length && typeof rec.correo === "string" && rec.correo) {
+    const redeemedAt = Number.isInteger(rec.redeemedAt) && rec.redeemedAt > 0
+      ? rec.redeemedAt : 0;
+    let expiresAt = Number.isInteger(rec.expiresAt) && rec.expiresAt > 0
+      ? rec.expiresAt : null;
+    if (!expiresAt && rec.durationMinutes > 0 && redeemedAt > 0)
+      expiresAt = redeemedAt + rec.durationMinutes * 60;
+    users = [{
+      correo: rec.correo,
+      hwid: typeof rec.hwid === "string" ? rec.hwid : "",
+      uid: typeof rec.uid === "string" ? rec.uid : "",
+      redeemedAt,
+      expiresAt,
+    }];
+  }
+  rec.users = users;
+  const first = users[0] || null;
+  rec.correo = first ? first.correo : "";
+  rec.hwid = first ? first.hwid : "";
+  rec.uid = first ? first.uid : "";
+  rec.redeemedAt = first ? first.redeemedAt : 0;
+  rec.days = Math.floor(rec.durationMinutes / (24 * 60));
+  rec.expiresAt = first && first.expiresAt ? first.expiresAt : 0;
+  return rec;
 }
 
-// Vista pública de una key para el admin: sin el hash.
-function vipKeyItem(rec) {
-  const correo = typeof rec.correo === "string" ? rec.correo : "";
-  const expiresAt = vipKeyExpiresAt(rec);
+// Vista pública de una key para el admin: sin el hash, HWID corto
+// por usuario. estado: inactiva (dada de baja) / vencida (llena y
+// todos vencidos) / agotada (sin cupos) / en_uso / activa.
+function vipKeyItem(rawRec) {
+  const rec = normalizeVipKey({ ...rawRec });
   const now = Math.floor(Date.now() / 1000);
+  const usedCount = rec.users.length;
+  const full = rec.maxUsers > 0 && usedCount >= rec.maxUsers;
+  const allExpired = usedCount > 0 &&
+    rec.users.every((u) => u.expiresAt && u.expiresAt <= now);
   return {
     id: rec.id || "",
     activa: rec.activa !== false,
     estado: rec.activa === false ? "inactiva"
-      : correo && expiresAt > 0 && expiresAt <= now ? "vencida"
-      : correo ? "canjeada" : "activa",
-    correo,
-    hwid: typeof rec.hwid === "string" ? rec.hwid : "",
-    uid: typeof rec.uid === "string" ? rec.uid : "",
+      : full && allExpired ? "vencida"
+      : full ? "agotada"
+      : usedCount > 0 ? "en_uso" : "activa",
     createdAt: rec.createdAt || 0,
-    redeemedAt: rec.redeemedAt || 0,
-    days: vipKeyDays(rec),
-    expiresAt,
+    durationMinutes: rec.durationMinutes,
+    maxUsers: rec.maxUsers,
+    usedCount,
+    users: rec.users.map((u) => ({
+      correo: u.correo,
+      hwid: u.hwid.slice(0, 8),
+      redeemedAt: u.redeemedAt,
+      expiresAt: u.expiresAt,
+    })),
+    // Compatibilidad con lectores anteriores (Admin v3 / v27):
+    correo: rec.correo,
+    hwid: rec.hwid,
+    uid: rec.uid,
+    redeemedAt: rec.redeemedAt,
+    days: rec.days,
+    expiresAt: rec.expiresAt,
   };
 }
 
@@ -427,9 +502,21 @@ async function handleAdminVipKeysCreate(payload) {
   const count = payload ? payload.count : null;
   if (![1, 5, 10].includes(count))
     return { code: 400, body: { ok: false, error: "bad_count", message: "Genera 1, 5 o 10 keys." } };
-  const days = payload && payload.days !== undefined ? payload.days : 0;
-  if (!Number.isInteger(days) || days < 0 || days > 3650)
-    return { code: 400, body: { ok: false, error: "bad_days", message: "Los días deben ser un entero entre 0 y 3650 (0 = sin vencimiento)." } };
+  // Duración: durationMinutes manda; days legacy se convierte.
+  let durationMinutes = 0;
+  if (payload && payload.durationMinutes !== undefined) {
+    if (!Number.isInteger(payload.durationMinutes) || payload.durationMinutes < 0 ||
+        payload.durationMinutes > MAX_DURATION_MINUTES)
+      return { code: 400, body: { ok: false, error: "bad_duration", message: "La duración debe ser un entero de minutos entre 0 y " + MAX_DURATION_MINUTES + " (0 = sin vencimiento)." } };
+    durationMinutes = payload.durationMinutes;
+  } else if (payload && payload.days !== undefined) {
+    if (!Number.isInteger(payload.days) || payload.days < 0 || payload.days > 3650)
+      return { code: 400, body: { ok: false, error: "bad_days", message: "Los días deben ser un entero entre 0 y 3650 (0 = sin vencimiento)." } };
+    durationMinutes = payload.days * 24 * 60;
+  }
+  const maxUsers = payload && payload.maxUsers !== undefined ? payload.maxUsers : 1;
+  if (!Number.isInteger(maxUsers) || maxUsers < 0 || maxUsers > 999)
+    return { code: 400, body: { ok: false, error: "bad_max_users", message: "El límite de usuarios debe ser un entero entre 0 y 999 (0 = infinita)." } };
   const keys = await readVipKeys();
   const now = Math.floor(Date.now() / 1000);
   const plain = [];
@@ -437,24 +524,21 @@ async function handleAdminVipKeysCreate(payload) {
   for (let i = 0; i < count; i++) {
     let key = newVipKey();
     while (keys[vipKeyHash(key)]) key = newVipKey();
-    const rec = {
+    const rec = normalizeVipKey({
       id: crypto.randomBytes(4).toString("hex"),
       activa: true,
-      correo: "",
-      hwid: "",
-      uid: "",
+      durationMinutes,
+      maxUsers,
+      users: [],
       createdAt: now,
-      redeemedAt: 0,
-      days,
-      expiresAt: 0,
-    };
+    });
     keys[vipKeyHash(key)] = rec;
     plain.push(key);
     items.push(vipKeyItem(rec));
   }
   if (!(await saveVipKeys(keys)))
     return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar las keys." } };
-  return { code: 200, body: { ok: true, keys: plain, items } };
+  return { code: 200, body: { ok: true, keys: plain, items, durationMinutes, maxUsers } };
 }
 
 async function handleAdminVipKeysList() {
@@ -480,12 +564,28 @@ async function handleAdminVipKeysDisable(payload) {
   return { code: 200, body: { ok: true, key: vipKeyItem(keys[hash]) } };
 }
 
-// Canje de key individual en /hub/access. Devuelve:
-//   {ok:true, days, expiresAt} canjeada o re-entrada de la misma cuenta
-//   {error:"key_inactiva"|"key_ya_canjeada"|"key_vencida"} no sirve
+// Eliminar de verdad: la key sale del registro y ya no canjea
+// (lo escrito cae a bad_password, como key desconocida).
+async function handleAdminVipKeysDelete(payload) {
+  const id = payload && typeof payload.id === "string" ? payload.id.trim() : "";
+  if (!id)
+    return { code: 400, body: { ok: false, error: "bad_id", message: "Falta el id de la key." } };
+  const keys = await readVipKeys();
+  const hash = Object.keys(keys).find((h) => keys[h] && keys[h].id === id);
+  if (!hash)
+    return { code: 404, body: { ok: false, error: "key_no_existe", message: "Esa key no existe." } };
+  delete keys[hash];
+  if (!(await saveVipKeys(keys)))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo eliminar la key." } };
+  return { code: 200, body: { ok: true, id, deleted: true } };
+}
+
+// Canje de key flexible en /hub/access. Devuelve:
+//   {ok:true, durationMinutes, maxUsers, expiresAt} canje o re-entrada
+//   {error:"key_inactiva"|"key_agotada"|"key_vencida"} no sirve
 //   null si lo escrito no es una key conocida (la app prueba Firestore)
-// El vencimiento corre desde el primer canje: expiresAt =
-// redeemedAt + days*86400 (days=0 o key vieja sin days: sin vencimiento).
+// Cada correo+HWID ocupa un cupo (maxUsers 0 = sin límite) y vence
+// durationMinutes después de SU canje (0 = sin vencimiento, null).
 async function redeemVipKey(written, email, hwid) {
   if (typeof written !== "string" || written.length < 1 || written.length > 128)
     return null;
@@ -494,29 +594,37 @@ async function redeemVipKey(written, email, hwid) {
   const rec = keys[hash];
   if (!rec) return null;
   if (rec.activa === false) return { error: "key_inactiva" };
-  const days = vipKeyDays(rec);
-  const correo = typeof rec.correo === "string" ? rec.correo : "";
-  if (correo) {
-    if (correo !== email || rec.hwid !== hwid)
-      return { error: "key_ya_canjeada" };
-    let expiresAt = vipKeyExpiresAt(rec);
-    if (!expiresAt && days > 0 && Number.isInteger(rec.redeemedAt) && rec.redeemedAt > 0) {
-      expiresAt = rec.redeemedAt + days * 86400;
-      rec.expiresAt = expiresAt;
-      if (!(await saveVipKeys(keys))) return { error: "storage_unavailable" };
-    }
-    if (expiresAt > 0 && expiresAt <= Math.floor(Date.now() / 1000))
+  normalizeVipKey(rec); // migra keys viejas al modelo flexible
+  const now = Math.floor(Date.now() / 1000);
+  const existing = rec.users.find((u) => u.correo === email && u.hwid === hwid);
+  if (existing) {
+    if (existing.expiresAt && existing.expiresAt <= now)
       return { error: "key_vencida" };
-    return { ok: true, days, expiresAt };
+    return {
+      ok: true,
+      durationMinutes: rec.durationMinutes,
+      maxUsers: rec.maxUsers,
+      expiresAt: existing.expiresAt || 0,
+    };
   }
-  rec.correo = email;
-  rec.hwid = hwid;
-  rec.uid = typeof rec.uid === "string" ? rec.uid : "";
-  rec.redeemedAt = Math.floor(Date.now() / 1000);
-  rec.days = days;
-  rec.expiresAt = days > 0 ? rec.redeemedAt + days * 86400 : 0;
+  if (rec.maxUsers > 0 && rec.users.length >= rec.maxUsers)
+    return { error: "key_agotada" };
+  const user = {
+    correo: email,
+    hwid,
+    uid: "",
+    redeemedAt: now,
+    expiresAt: rec.durationMinutes > 0 ? now + rec.durationMinutes * 60 : null,
+  };
+  rec.users.push(user);
+  normalizeVipKey(rec);
   if (!(await saveVipKeys(keys))) return { error: "storage_unavailable" };
-  return { ok: true, days, expiresAt: rec.expiresAt };
+  return {
+    ok: true,
+    durationMinutes: rec.durationMinutes,
+    maxUsers: rec.maxUsers,
+    expiresAt: user.expiresAt || 0,
+  };
 }
 
 const MAX_DEVICES = 500;
@@ -760,6 +868,8 @@ async function handleAccess(payload) {
     return { code: 401, body: { ok: false, error: "bad_account", message: "Primero entra con tu cuenta." } };
   let viaKey = false;
   let vipDays = 0;
+  let vipDurationMinutes = 0;
+  let vipMaxUsers = 0;
   let vipExpiresAt = 0;
   if (plan === "vip" && !(await vipPasswordOk(payload.password))) {
     // No es la contraseña compartida: probar key individual.
@@ -768,14 +878,16 @@ async function handleAccess(payload) {
       return { code: 403, body: { ok: false, error: "bad_password", message: "Contraseña VIP incorrecta." } };
     if (redeemed.error === "key_inactiva")
       return { code: 403, body: { ok: false, error: "key_inactiva", message: "Esa key ya no está activa." } };
-    if (redeemed.error === "key_ya_canjeada")
-      return { code: 403, body: { ok: false, error: "key_ya_canjeada", message: "Esa key ya fue canjeada por otra cuenta." } };
+    if (redeemed.error === "key_agotada")
+      return { code: 403, body: { ok: false, error: "key_agotada", message: "Esa key ya alcanzó su límite de usuarios." } };
     if (redeemed.error === "key_vencida")
       return { code: 403, body: { ok: false, error: "key_vencida", message: "Tu key VIP ya venció." } };
     if (redeemed.error)
       return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo canjear la key, intenta luego." } };
     viaKey = true;
-    vipDays = Number.isInteger(redeemed.days) ? redeemed.days : 0;
+    vipDurationMinutes = Number.isInteger(redeemed.durationMinutes) ? redeemed.durationMinutes : 0;
+    vipDays = Math.floor(vipDurationMinutes / (24 * 60));
+    vipMaxUsers = Number.isInteger(redeemed.maxUsers) ? redeemed.maxUsers : 0;
     vipExpiresAt = Number.isInteger(redeemed.expiresAt) && redeemed.expiresAt > 0
       ? redeemed.expiresAt : 0;
   }
@@ -789,7 +901,7 @@ async function handleAccess(payload) {
   await saveAccounts(resolved.accounts);
   await registerDevice(v.hwid, plan, v.model, v.versionCode);
   const { token, exp } = makeToken(v.versionCode, plan, v.hwid);
-  return { code: 200, body: { ok: true, token, exp, plan, email: resolved.email, viaKey, vipDays, vipExpiresAt } };
+  return { code: 200, body: { ok: true, token, exp, plan, email: resolved.email, viaKey, vipDays, vipDurationMinutes, vipMaxUsers, vipExpiresAt } };
 }
 
 // Actualización parcial del control con validación estricta.
@@ -1160,7 +1272,8 @@ async function hubHandler(req, res, p, searchParams) {
   }
   if ((req.method === "POST" && p === "/hub/admin/vip-keys") ||
       (req.method === "GET" && p === "/hub/admin/vip-keys") ||
-      (req.method === "POST" && p === "/hub/admin/vip-keys/disable")) {
+      (req.method === "POST" && p === "/hub/admin/vip-keys/disable") ||
+      (req.method === "POST" && p === "/hub/admin/vip-keys/delete")) {
     if (rateLimited("admk:" + ip, 60)) {
       sendJson(res, 429, { ok: false, error: "rate_limited" });
       return true;
@@ -1181,7 +1294,8 @@ async function hubHandler(req, res, p, searchParams) {
       sendJson(res, 400, { ok: false, error: "bad_json", message: "Datos inválidos." });
       return true;
     }
-    const handler = p.endsWith("/disable") ? handleAdminVipKeysDisable : handleAdminVipKeysCreate;
+    const handler = p.endsWith("/disable") ? handleAdminVipKeysDisable
+      : p.endsWith("/delete") ? handleAdminVipKeysDelete : handleAdminVipKeysCreate;
     const { code, body } = await handler(payload || {});
     sendJson(res, code, body);
     return true;
