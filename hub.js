@@ -17,6 +17,12 @@
 //                        hash en Supabase), registra el HWID y devuelve
 //                        token con plan. Sin firma buena no hay acceso.
 //   POST /hub/admin/vip-password -> cambia la contraseña VIP (hash).
+//   POST /hub/admin/vip-keys -> genera keys VIP individuales (1|5|10);
+//                        en claro solo en esta respuesta, guardadas como hash.
+//   GET  /hub/admin/vip-keys -> lista keys (id, estado, correo, HWID).
+//   POST /hub/admin/vip-keys/disable -> desactiva una key por id.
+//                        /hub/access canjea keys individuales (una vez,
+//                        amarradas a correo + HWID de la cuenta).
 //   POST /hub/account/register -> crea cuenta (correo + contraseña),
 //                        UNA cuenta por teléfono (HWID) y un teléfono
 //                        por cuenta. Contraseña solo hash scrypt con sal.
@@ -335,6 +341,145 @@ async function handleAdminVipPassword(payload) {
   return { code: 200, body: { ok: true, message: "Contraseña VIP actualizada." } };
 }
 
+// ---- Keys VIP individuales (generador en VEXEL ADMIN v2) ----
+// En Supabase config hub_vip_keys va un mapa hash -> registro, donde
+// hash = SHA-256("vexel-vip-v1|" + key), el mismo hash que Firestore.
+// La key en claro nunca se guarda: solo se devuelve al generarla.
+const MAX_VIP_KEYS = 2000;
+const VIP_KEY_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // sin 0/O/1/I/L
+
+function vipKeyHash(key) {
+  return crypto.createHash("sha256").update("vexel-vip-v1|" + key).digest("hex");
+}
+
+function newVipKey() {
+  const group = () => {
+    let s = "";
+    while (s.length < 4) {
+      for (const b of crypto.randomBytes(8)) {
+        if (b < 248 && s.length < 4) s += VIP_KEY_ALPHABET[b % VIP_KEY_ALPHABET.length];
+      }
+    }
+    return s;
+  };
+  return `VEXEL-${group()}-${group()}-${group()}`;
+}
+
+async function readVipKeys() {
+  const raw = await configGet("hub_vip_keys");
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return {};
+}
+
+async function saveVipKeys(keys) {
+  const hashes = Object.keys(keys);
+  if (hashes.length > MAX_VIP_KEYS) {
+    // Podar primero inactivas viejas; nunca canjeadas activas.
+    hashes
+      .filter((h) => keys[h] && keys[h].activa === false)
+      .sort((a, b) => (keys[a].createdAt || 0) - (keys[b].createdAt || 0))
+      .slice(0, hashes.length - MAX_VIP_KEYS)
+      .forEach((h) => delete keys[h]);
+  }
+  return configSet("hub_vip_keys", JSON.stringify(keys));
+}
+
+// Vista pública de una key para el admin: sin el hash.
+function vipKeyItem(rec) {
+  const correo = typeof rec.correo === "string" ? rec.correo : "";
+  return {
+    id: rec.id || "",
+    activa: rec.activa !== false,
+    estado: rec.activa === false ? "inactiva" : correo ? "canjeada" : "activa",
+    correo,
+    hwid: typeof rec.hwid === "string" ? rec.hwid : "",
+    uid: typeof rec.uid === "string" ? rec.uid : "",
+    createdAt: rec.createdAt || 0,
+    redeemedAt: rec.redeemedAt || 0,
+  };
+}
+
+async function handleAdminVipKeysCreate(payload) {
+  const count = payload ? payload.count : null;
+  if (![1, 5, 10].includes(count))
+    return { code: 400, body: { ok: false, error: "bad_count", message: "Genera 1, 5 o 10 keys." } };
+  const keys = await readVipKeys();
+  const now = Math.floor(Date.now() / 1000);
+  const plain = [];
+  const items = [];
+  for (let i = 0; i < count; i++) {
+    let key = newVipKey();
+    while (keys[vipKeyHash(key)]) key = newVipKey();
+    const rec = {
+      id: crypto.randomBytes(4).toString("hex"),
+      activa: true,
+      correo: "",
+      hwid: "",
+      uid: "",
+      createdAt: now,
+      redeemedAt: 0,
+    };
+    keys[vipKeyHash(key)] = rec;
+    plain.push(key);
+    items.push(vipKeyItem(rec));
+  }
+  if (!(await saveVipKeys(keys)))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo guardar las keys." } };
+  return { code: 200, body: { ok: true, keys: plain, items } };
+}
+
+async function handleAdminVipKeysList() {
+  const keys = await readVipKeys();
+  const items = Object.values(keys)
+    .filter((r) => r && typeof r === "object")
+    .map(vipKeyItem)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return { code: 200, body: { ok: true, keys: items } };
+}
+
+async function handleAdminVipKeysDisable(payload) {
+  const id = payload && typeof payload.id === "string" ? payload.id.trim() : "";
+  if (!id)
+    return { code: 400, body: { ok: false, error: "bad_id", message: "Falta el id de la key." } };
+  const keys = await readVipKeys();
+  const hash = Object.keys(keys).find((h) => keys[h] && keys[h].id === id);
+  if (!hash)
+    return { code: 404, body: { ok: false, error: "key_no_existe", message: "Esa key no existe." } };
+  keys[hash].activa = false;
+  if (!(await saveVipKeys(keys)))
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo desactivar la key." } };
+  return { code: 200, body: { ok: true, key: vipKeyItem(keys[hash]) } };
+}
+
+// Canje de key individual en /hub/access. Devuelve:
+//   {ok:true} canjeada o re-entrada de la misma cuenta
+//   {error:"key_inactiva"|"key_ya_canjeada"} key conocida pero no sirve
+//   null si lo escrito no es una key conocida (la app prueba Firestore)
+async function redeemVipKey(written, email, hwid) {
+  if (typeof written !== "string" || written.length < 1 || written.length > 128)
+    return null;
+  const keys = await readVipKeys();
+  const hash = vipKeyHash(written.trim().toUpperCase());
+  const rec = keys[hash];
+  if (!rec) return null;
+  if (rec.activa === false) return { error: "key_inactiva" };
+  const correo = typeof rec.correo === "string" ? rec.correo : "";
+  if (correo) {
+    if (correo === email && rec.hwid === hwid) return { ok: true };
+    return { error: "key_ya_canjeada" };
+  }
+  rec.correo = email;
+  rec.hwid = hwid;
+  rec.uid = typeof rec.uid === "string" ? rec.uid : "";
+  rec.redeemedAt = Math.floor(Date.now() / 1000);
+  if (!(await saveVipKeys(keys))) return { error: "storage_unavailable" };
+  return { ok: true };
+}
+
 const MAX_DEVICES = 500;
 
 // Registro de dispositivos por HWID en Supabase config hub_devices:
@@ -566,8 +711,20 @@ async function handleAccess(payload) {
   const resolved = await resolveAccount(payload.accountToken, v.hwid);
   if (!resolved)
     return { code: 401, body: { ok: false, error: "bad_account", message: "Primero entra con tu cuenta." } };
-  if (plan === "vip" && !(await vipPasswordOk(payload.password)))
-    return { code: 403, body: { ok: false, error: "bad_password", message: "Contraseña VIP incorrecta." } };
+  let viaKey = false;
+  if (plan === "vip" && !(await vipPasswordOk(payload.password))) {
+    // No es la contraseña compartida: probar key individual.
+    const redeemed = await redeemVipKey(payload.password, resolved.email, v.hwid);
+    if (!redeemed)
+      return { code: 403, body: { ok: false, error: "bad_password", message: "Contraseña VIP incorrecta." } };
+    if (redeemed.error === "key_inactiva")
+      return { code: 403, body: { ok: false, error: "key_inactiva", message: "Esa key ya no está activa." } };
+    if (redeemed.error === "key_ya_canjeada")
+      return { code: 403, body: { ok: false, error: "key_ya_canjeada", message: "Esa key ya fue canjeada por otra cuenta." } };
+    if (redeemed.error)
+      return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo canjear la key, intenta luego." } };
+    viaKey = true;
+  }
   // El plan queda ligado a la cuenta.
   resolved.account.plan = plan;
   resolved.account.lastSeen = Math.floor(Date.now() / 1000);
@@ -575,7 +732,7 @@ async function handleAccess(payload) {
   await saveAccounts(resolved.accounts);
   await registerDevice(v.hwid, plan, v.model, v.versionCode);
   const { token, exp } = makeToken(v.versionCode, plan, v.hwid);
-  return { code: 200, body: { ok: true, token, exp, plan, email: resolved.email } };
+  return { code: 200, body: { ok: true, token, exp, plan, email: resolved.email, viaKey } };
 }
 
 // Actualización parcial del control con validación estricta.
@@ -941,6 +1098,34 @@ async function hubHandler(req, res, p, searchParams) {
       return true;
     }
     const { code, body } = await handleAdminVipPassword(payload || {});
+    sendJson(res, code, body);
+    return true;
+  }
+  if ((req.method === "POST" && p === "/hub/admin/vip-keys") ||
+      (req.method === "GET" && p === "/hub/admin/vip-keys") ||
+      (req.method === "POST" && p === "/hub/admin/vip-keys/disable")) {
+    if (rateLimited("admk:" + ip, 60)) {
+      sendJson(res, 429, { ok: false, error: "rate_limited" });
+      return true;
+    }
+    if (!(await adminOk(req))) {
+      sendJson(res, 401, { ok: false, error: "unauthorized" });
+      return true;
+    }
+    if (req.method === "GET") {
+      const { code, body } = await handleAdminVipKeysList();
+      sendJson(res, code, body);
+      return true;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(await readBody(req));
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json", message: "Datos inválidos." });
+      return true;
+    }
+    const handler = p.endsWith("/disable") ? handleAdminVipKeysDisable : handleAdminVipKeysCreate;
+    const { code, body } = await handler(payload || {});
     sendJson(res, code, body);
     return true;
   }
