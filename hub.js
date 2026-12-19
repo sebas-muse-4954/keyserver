@@ -60,15 +60,18 @@
 //   {byEmail, byHwid}); la key se crea en hub_vip_keys y se canjea
 //   normal en /hub/access. Segunda vez: 409 key_gratis_ya_usada.
 //   Web pública X-DRIVE: GET / (con meta de verificación Monetag) y
-//   GET /generar-key. POST /hub/web-key/start {email,hwid} devuelve
-//   {ok,token,waitSeconds:15,smartlink}; POST /hub/web-key/generate
-//   {token} exige token firmado de 15 s a 15 min y crea UNA key
-//   activa de 7 horas por identidad (hash correo+HWID, o IP si no
-//   vienen): registro hub_web_keys, key en hub_vip_keys
-//   (durationMinutes 420, maxUsers 1); si ya hay una activa,
-//   409 key_activa con retryAfterSeconds. El SmartLink vive en
-//   hub_ad_config {smartlink} y se lee/guarda con GET/POST
-//   /hub/admin/ad-config (adminOk, solo https).
+//   GET /generar-key. Son 5 anuncios, 10 s de espera por paso
+//   impuesta en servidor: POST /hub/web-key/start {email,hwid} ->
+//   {ok,token,step:0,totalSteps:5,waitSeconds:10,smartlink};
+//   POST /hub/web-key/step {token} exige >=10 s desde el token
+//   anterior y devuelve el token del paso siguiente;
+//   POST /hub/web-key/generate {token} solo tras el paso 5 crea la
+//   key de 7 horas (hub_vip_keys, durationMinutes 420, maxUsers 1).
+//   UNA sola vez por persona para siempre: registro permanente
+//   hub_web_keys por hash correo+HWID y hash de IP de respaldo; si
+//   ya generó, start/step/generate responden 409
+//   key_gratis_ya_usada. El SmartLink vive en hub_ad_config
+//   {smartlink}, GET/POST /hub/admin/ad-config (adminOk, https).
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -1773,11 +1776,13 @@ async function handleFreeKey(payload) {
 // ---- Web pública X-DRIVE + key de 7 horas viendo un anuncio ----
 // GET / lleva el meta de verificación de Monetag EXACTO en <head>.
 // El flujo web NO promete pago por ver: abre el SmartLink en otra
-// pestaña, espera 15 s (el servidor lo exige con token firmado) y
-// genera una key de 7 horas, una activa por identidad.
+// pestaña, espera 10 s por anuncio (el servidor lo exige con
+// token firmado por paso) y genera una key de 7 horas, una sola
+// vez por persona para siempre.
 const MONETAG_META = '<meta name="monetag" content="e4bca1e8f3cc2d0fb3ab4a37baee25ee">';
 const AD_CONFIG_DEFAULTS = { smartlink: "https://uplcm.com/4/12527677" };
-const WEB_KEY_WAIT_SECONDS = 15;
+const WEB_KEY_WAIT_SECONDS = 10;
+const WEB_KEY_TOTAL_STEPS = 5;
 const WEB_KEY_TOKEN_MAX_SECONDS = 15 * 60;
 const WEB_KEY_DURATION_MINUTES = 420;
 
@@ -1804,19 +1809,21 @@ async function handleAdminAdConfigSave(payload) {
   return { code: 200, body: { ok: true, smartlink } };
 }
 
-function webKeyIdentityHash(payload, ip) {
+function webKeyIdentityHashes(payload, ip) {
   const email = normalizeEmail(payload && payload.email);
   const hwid = str(payload && payload.hwid, 128).toLowerCase();
-  if (emailOk(email) && /^[a-z0-9._-]{4,128}$/.test(hwid))
-    return crypto.createHash("sha256")
-      .update("hub-web-key-id-v1|" + email + "|" + hwid).digest("hex");
-  return crypto.createHash("sha256")
+  const ipHash = crypto.createHash("sha256")
     .update("hub-web-key-id-v1|ip|" + String(ip || "?")).digest("hex");
+  const id = emailOk(email) && /^[a-z0-9._-]{4,128}$/.test(hwid)
+    ? crypto.createHash("sha256")
+        .update("hub-web-key-id-v1|" + email + "|" + hwid).digest("hex")
+    : ipHash;
+  return { id, ip: ipHash };
 }
 
-function makeWebKeyToken(idHash) {
+function makeWebKeyToken(ids, step) {
   const payload = b64url(JSON.stringify({
-    t: "webkey", id: idHash,
+    t: "webkey", id: ids.id, ip: ids.ip, step,
     iat: Math.floor(Date.now() / 1000),
     n: crypto.randomBytes(8).toString("hex"),
   }));
@@ -1839,26 +1846,14 @@ function webKeyTokenData(token) {
       parts[0].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"));
     if (data.t !== "webkey") return null;
     if (typeof data.id !== "string" || !/^[0-9a-f]{64}$/.test(data.id)) return null;
+    if (typeof data.ip !== "string" || !/^[0-9a-f]{64}$/.test(data.ip)) return null;
+    if (!Number.isInteger(data.step) || data.step < 0 ||
+        data.step > WEB_KEY_TOTAL_STEPS) return null;
     if (!Number.isInteger(data.iat) || data.iat <= 0) return null;
     return data;
   } catch {
     return null;
   }
-}
-
-async function handleWebKeyStart(payload, ip) {
-  if (!ADMIN_SECRET)
-    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no está listo, intenta luego." } };
-  const { smartlink } = await readAdConfig();
-  return {
-    code: 200,
-    body: {
-      ok: true,
-      token: makeWebKeyToken(webKeyIdentityHash(payload, ip)),
-      waitSeconds: WEB_KEY_WAIT_SECONDS,
-      smartlink,
-    },
-  };
 }
 
 async function readWebKeys() {
@@ -1871,38 +1866,83 @@ async function readWebKeys() {
   return {};
 }
 
+// Una sola vez por persona PARA SIEMPRE: el registro hub_web_keys
+// nunca se poda. Se revisa la identidad (correo+HWID) y además el
+// hash de IP como respaldo, y al generar se registran ambas.
+function webKeyUsed(registry, ids) {
+  return Boolean(registry[ids.id] || registry[ids.ip]);
+}
+function webKeyUsedResponse() {
+  return {
+    code: 409,
+    body: {
+      ok: false, error: "key_gratis_ya_usada",
+      message: "Ya usaste tu key gratis. Es una sola vez por persona.",
+    },
+  };
+}
+
+async function handleWebKeyStart(payload, ip) {
+  if (!ADMIN_SECRET)
+    return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no está listo, intenta luego." } };
+  const ids = webKeyIdentityHashes(payload, ip);
+  // Antes de hacerle ver los 5 anuncios: si ya generó, se le dice ya.
+  if (webKeyUsed(await readWebKeys(), ids)) return webKeyUsedResponse();
+  const { smartlink } = await readAdConfig();
+  return {
+    code: 200,
+    body: {
+      ok: true,
+      token: makeWebKeyToken(ids, 0),
+      step: 0,
+      totalSteps: WEB_KEY_TOTAL_STEPS,
+      waitSeconds: WEB_KEY_WAIT_SECONDS,
+      smartlink,
+    },
+  };
+}
+
+// Cada paso exige la espera mínima desde que se emitió el token del
+// paso anterior (iat firmado): no se puede saltar la cuenta atrás.
+async function handleWebKeyStep(payload) {
+  const data = webKeyTokenData(payload && payload.token);
+  if (!data)
+    return { code: 401, body: { ok: false, error: "token_invalido", message: "Vuelve a empezar: toca Ver anuncio otra vez." } };
+  if (data.step >= WEB_KEY_TOTAL_STEPS)
+    return { code: 400, body: { ok: false, error: "pasos_completos", message: "Ya completaste los anuncios: genera tu key." } };
+  const age = Math.floor(Date.now() / 1000) - data.iat;
+  if (age < WEB_KEY_WAIT_SECONDS)
+    return { code: 400, body: { ok: false, error: "espera", retryAfterSeconds: WEB_KEY_WAIT_SECONDS - age, message: "Espera a que termine la cuenta atrás." } };
+  if (age > WEB_KEY_TOKEN_MAX_SECONDS)
+    return { code: 400, body: { ok: false, error: "token_expirado", message: "Pasó mucho tiempo: vuelve a empezar." } };
+  if (webKeyUsed(await readWebKeys(), data)) return webKeyUsedResponse();
+  const { smartlink } = await readAdConfig();
+  const step = data.step + 1;
+  return {
+    code: 200,
+    body: {
+      ok: true,
+      token: makeWebKeyToken(data, step),
+      step,
+      totalSteps: WEB_KEY_TOTAL_STEPS,
+      waitSeconds: WEB_KEY_WAIT_SECONDS,
+      smartlink,
+    },
+  };
+}
+
 async function handleWebKeyGenerate(payload) {
   const data = webKeyTokenData(payload && payload.token);
   if (!data)
     return { code: 401, body: { ok: false, error: "token_invalido", message: "Vuelve a empezar: toca Ver anuncio otra vez." } };
+  if (data.step < WEB_KEY_TOTAL_STEPS)
+    return { code: 400, body: { ok: false, error: "pasos_incompletos", step: data.step, totalSteps: WEB_KEY_TOTAL_STEPS, message: "Primero completa los " + WEB_KEY_TOTAL_STEPS + " anuncios." } };
   const now = Math.floor(Date.now() / 1000);
-  const age = now - data.iat;
-  if (age < WEB_KEY_WAIT_SECONDS)
-    return { code: 400, body: { ok: false, error: "espera", retryAfterSeconds: WEB_KEY_WAIT_SECONDS - age, message: "Espera a que termine la cuenta atrás." } };
-  if (age > WEB_KEY_TOKEN_MAX_SECONDS)
-    return { code: 400, body: { ok: false, error: "token_expirado", message: "Pasó mucho tiempo: toca Ver anuncio otra vez." } };
+  if (now - data.iat > WEB_KEY_TOKEN_MAX_SECONDS)
+    return { code: 400, body: { ok: false, error: "token_expirado", message: "Pasó mucho tiempo: vuelve a empezar." } };
   const registry = await readWebKeys();
+  if (webKeyUsed(registry, data)) return webKeyUsedResponse();
   const keys = await readVipKeys();
-  // Poda vencidas; una activa por identidad mientras su key exista
-  // y siga activa en hub_vip_keys.
-  for (const id of Object.keys(registry)) {
-    const rec = registry[id];
-    if (!rec || !Number.isInteger(rec.expiresAt) || rec.expiresAt <= now)
-      delete registry[id];
-  }
-  const current = registry[data.id];
-  if (current && typeof current.hash === "string" &&
-      keys[current.hash] && keys[current.hash].activa !== false) {
-    return {
-      code: 409,
-      body: {
-        ok: false, error: "key_activa",
-        retryAfterSeconds: Math.max(1, current.expiresAt - now),
-        message: "Ya tienes una key de 7 horas activa. Cuando venza podrás generar otra.",
-      },
-    };
-  }
-  if (current) delete registry[data.id];
   let key = newVipKey();
   while (keys[vipKeyHash(key)]) key = newVipKey();
   const hash = vipKeyHash(key);
@@ -1917,10 +1957,12 @@ async function handleWebKeyGenerate(payload) {
   });
   if (!(await saveVipKeys(keys)))
     return { code: 503, body: { ok: false, error: "storage_unavailable", message: "El servidor no pudo generar tu key, intenta luego." } };
-  registry[data.id] = {
+  const record = {
     hash, createdAt: now,
     expiresAt: now + WEB_KEY_DURATION_MINUTES * 60,
   };
+  registry[data.id] = record;
+  registry[data.ip] = record;
   if (!(await configSet("hub_web_keys", JSON.stringify(registry)))) {
     delete keys[hash];
     await saveVipKeys(keys);
@@ -1990,6 +2032,10 @@ justify-content:center;font-weight:900;color:#052e16;background:linear-gradient(
 #keyBox{width:100%;padding:16px;border-radius:14px;border:1px dashed #22c55e;
 background:#052e16;color:#bbf7d0;font-family:ui-monospace,monospace;font-size:18px;
 text-align:center;letter-spacing:1px}
+#progress{font-weight:800;color:#4ade80;margin:0 0 12px;font-size:17px}
+.dots{display:flex;gap:10px;justify-content:center;margin:0 0 20px}
+.dot{width:16px;height:16px;border-radius:50%;background:#ffffff22;border:1px solid #22c55e66}
+.dot.on{background:#4ade80;box-shadow:0 0 14px #22c55eaa}
 .note{color:#6ee7b7aa;font-size:13px;margin-top:22px;line-height:1.5}
 .err{color:#fca5a5!important}
 `;
@@ -2016,9 +2062,9 @@ function homePage() {
     "<div class=\"feats\">" +
     "<div class=\"feat\"><b>Bots</b>WhatsApp y Telegram</div>" +
     "<div class=\"feat\"><b>Juegos</b>Locales y en línea</div>" +
-    "<div class=\"feat\"><b>7 horas</b>Key viendo un anuncio</div>" +
+    "<div class=\"feat\"><b>7 horas</b>Key viendo 5 anuncios</div>" +
     "</div>" +
-    "<p class=\"note\">Genera tu key gratis viendo un anuncio y canjéala en la app X-DRIVE. Una key activa por cuenta.</p>",
+    "<p class=\"note\">Genera tu key gratis viendo 5 anuncios y canjéala en la app X-DRIVE. Es una sola vez por persona.</p>",
     "");
 }
 
@@ -2027,12 +2073,17 @@ var params = new URLSearchParams(location.hash.replace(/^#/, ""));
 var email = params.get("e") || params.get("email") || "";
 var hwid = params.get("h") || params.get("hwid") || "";
 var token = "";
+var smartlink = "";
+var completed = 0;
+var totalSteps = 5;
+var waitSeconds = 10;
 var adBtn = document.getElementById("adBtn");
 var genBtn = document.getElementById("genBtn");
 var statusEl = document.getElementById("status");
 var countEl = document.getElementById("count");
 var barEl = document.getElementById("bar");
 var barFill = document.getElementById("barFill");
+var progressEl = document.getElementById("progress");
 if (email) {
   var parts = email.split("@");
   var masked = parts.length === 2 ? parts[0].charAt(0) + "***@" + parts[1] : email;
@@ -2042,11 +2093,19 @@ function setStatus(text, isErr) {
   statusEl.textContent = text;
   statusEl.className = isErr ? "err" : "";
 }
-function fmtRetry(sec) {
-  sec = Math.max(1, Math.ceil(sec || 0));
-  var h = Math.floor(sec / 3600), m = Math.ceil((sec % 3600) / 60);
-  if (h > 0) return h + " h " + m + " min";
-  return m + " min";
+function renderProgress() {
+  progressEl.textContent = "Progreso: " + completed + "/" + totalSteps + " anuncios";
+  var dots = document.querySelectorAll(".dot");
+  for (var i = 0; i < dots.length; i++) {
+    dots[i].className = "dot" + (i < completed ? " on" : "");
+  }
+  if (completed >= totalSteps) {
+    adBtn.disabled = true;
+    adBtn.textContent = "Anuncios completados " + totalSteps + "/" + totalSteps;
+    genBtn.disabled = false;
+  } else {
+    adBtn.textContent = "Ver anuncio " + (completed + 1) + " de " + totalSteps;
+  }
 }
 function postJson(url, body) {
   return fetch(url, {
@@ -2057,13 +2116,85 @@ function postJson(url, body) {
     return r.json().then(function (j) { return { code: r.status, body: j }; });
   });
 }
-adBtn.addEventListener("click", function () {
+function alreadyUsed() {
   adBtn.disabled = true;
   genBtn.disabled = true;
+  setStatus("Ya usaste tu key gratis. Es una sola vez por persona.", true);
+}
+function countdownThen(done) {
+  countEl.style.display = "block";
+  barEl.style.display = "block";
+  var left = waitSeconds;
+  countEl.textContent = left;
+  barFill.style.width = "0%";
+  var timer = setInterval(function () {
+    left -= 1;
+    barFill.style.width = Math.min(100, ((waitSeconds - left) / waitSeconds) * 100) + "%";
+    countEl.textContent = Math.max(0, left);
+    if (left <= 0) {
+      clearInterval(timer);
+      done();
+    }
+  }, 1000);
+}
+function finishStep() {
+  postJson("/hub/web-key/step", { token: token }).then(function (r) {
+    if (r.code === 409 && r.body && r.body.error === "key_gratis_ya_usada") {
+      alreadyUsed();
+      return;
+    }
+    if (!r.body || !r.body.ok) {
+      token = ""; completed = 0; renderProgress();
+      adBtn.disabled = false;
+      setStatus((r.body && r.body.message) || "Algo falló, vuelve a empezar.", true);
+      return;
+    }
+    token = r.body.token;
+    smartlink = r.body.smartlink || smartlink;
+    completed = r.body.step;
+    renderProgress();
+    if (completed >= totalSteps) {
+      setStatus("Listo " + totalSteps + "/" + totalSteps + ": ya puedes generar tu key de 7 horas.");
+    } else {
+      adBtn.disabled = false;
+      setStatus("Anuncio " + completed + "/" + totalSteps + " listo. Sigue con el siguiente.");
+    }
+  }).catch(function () {
+    adBtn.disabled = false;
+    setStatus("Sin conexión con el servidor, intenta otra vez.", true);
+  });
+}
+adBtn.addEventListener("click", function () {
+  if (completed >= totalSteps) return;
+  adBtn.disabled = true;
   document.getElementById("result").style.display = "none";
-  setStatus("Preparando tu anuncio...");
   var win = window.open("about:blank", "_blank");
+  function openAd() {
+    if (win) {
+      win.location.href = smartlink;
+      setStatus("El anuncio " + (completed + 1) + "/" + totalSteps +
+        " se abrió en otra pestaña. Vuelve aquí y espera la cuenta atrás.");
+    } else {
+      statusEl.innerHTML = "";
+      var a = document.createElement("a");
+      a.href = smartlink; a.target = "_blank"; a.rel = "noopener";
+      a.textContent = "Toca aquí para ver el anuncio " + (completed + 1) + "/" + totalSteps;
+      statusEl.appendChild(a);
+      statusEl.appendChild(document.createTextNode(" y vuelve a esta pestaña."));
+    }
+    countdownThen(finishStep);
+  }
+  if (token) {
+    openAd();
+    return;
+  }
+  setStatus("Preparando tus anuncios...");
   postJson("/hub/web-key/start", { email: email, hwid: hwid }).then(function (r) {
+    if (r.code === 409 && r.body && r.body.error === "key_gratis_ya_usada") {
+      if (win) win.close();
+      alreadyUsed();
+      return;
+    }
     if (!r.body || !r.body.ok) {
       if (win) win.close();
       adBtn.disabled = false;
@@ -2071,35 +2202,10 @@ adBtn.addEventListener("click", function () {
       return;
     }
     token = r.body.token;
-    var wait = r.body.waitSeconds || 15;
-    if (win) {
-      win.location.href = r.body.smartlink;
-      setStatus("El anuncio se abrió en otra pestaña. Vuelve aquí y espera la cuenta atrás.");
-    } else {
-      statusEl.innerHTML = "";
-      var a = document.createElement("a");
-      a.href = r.body.smartlink; a.target = "_blank"; a.rel = "noopener";
-      a.textContent = "Toca aquí para ver el anuncio";
-      statusEl.appendChild(a);
-      statusEl.appendChild(document.createTextNode(" y vuelve a esta pestaña."));
-    }
-    countEl.style.display = "block";
-    barEl.style.display = "block";
-    var left = wait;
-    countEl.textContent = left;
-    barFill.style.width = "0%";
-    var timer = setInterval(function () {
-      left -= 1;
-      barFill.style.width = Math.min(100, ((wait - left) / wait) * 100) + "%";
-      if (left <= 0) {
-        clearInterval(timer);
-        countEl.textContent = "0";
-        genBtn.disabled = false;
-        setStatus("Listo: ya puedes generar tu key de 7 horas.");
-      } else {
-        countEl.textContent = left;
-      }
-    }, 1000);
+    smartlink = r.body.smartlink;
+    totalSteps = r.body.totalSteps || totalSteps;
+    waitSeconds = r.body.waitSeconds || waitSeconds;
+    openAd();
   }).catch(function () {
     if (win) win.close();
     adBtn.disabled = false;
@@ -2107,7 +2213,7 @@ adBtn.addEventListener("click", function () {
   });
 });
 genBtn.addEventListener("click", function () {
-  if (!token) return;
+  if (!token || completed < totalSteps) return;
   genBtn.disabled = true;
   setStatus("Generando tu key...");
   postJson("/hub/web-key/generate", { token: token }).then(function (r) {
@@ -2117,13 +2223,12 @@ genBtn.addEventListener("click", function () {
       setStatus(r.body.message || "Tu key de 7 horas está lista.");
       return;
     }
-    adBtn.disabled = false;
-    if (r.code === 409 && r.body && r.body.error === "key_activa") {
-      setStatus("Ya tienes una key activa. Podrás generar otra en " +
-        fmtRetry(r.body.retryAfterSeconds) + ".", true);
-    } else {
-      setStatus((r.body && r.body.message) || "Algo falló, intenta otra vez.", true);
+    if (r.code === 409 && r.body && r.body.error === "key_gratis_ya_usada") {
+      alreadyUsed();
+      return;
     }
+    genBtn.disabled = false;
+    setStatus((r.body && r.body.message) || "Algo falló, intenta otra vez.", true);
   }).catch(function () {
     genBtn.disabled = false;
     setStatus("Sin conexión con el servidor, intenta otra vez.", true);
@@ -2140,20 +2245,23 @@ document.getElementById("copyBtn").addEventListener("click", function () {
     box.select(); document.execCommand("copy"); done();
   }
 });
+renderProgress();
 `;
 
 function generarKeyPage() {
   return webPage("Generar key — X-DRIVE",
     "<div class=\"logo\">X</div>" +
     "<h1>Key de <span>7 horas</span></h1>" +
-    "<p class=\"sub\">Sigue los pasos y genera tu key de X-DRIVE.</p>" +
+    "<p class=\"sub\">Ve 5 anuncios y genera tu key de X-DRIVE. Es una sola vez por persona.</p>" +
     "<p id=\"identity\"></p>" +
     "<div class=\"steps\">" +
-    "<div class=\"step\"><div class=\"num\">1</div><p><b>Ver anuncio:</b> se abre en otra pestaña.</p></div>" +
-    "<div class=\"step\"><div class=\"num\">2</div><p><b>Espera 15 segundos</b> aquí, con la cuenta atrás.</p></div>" +
+    "<div class=\"step\"><div class=\"num\">1</div><p><b>Ve 5 anuncios:</b> cada uno se abre en otra pestaña.</p></div>" +
+    "<div class=\"step\"><div class=\"num\">2</div><p><b>Espera 10 segundos</b> por anuncio, aquí con la cuenta atrás.</p></div>" +
     "<div class=\"step\"><div class=\"num\">3</div><p><b>Genera tu key</b> de 7 horas y cópiala para canjearla en la app.</p></div>" +
     "</div>" +
-    "<button class=\"btn\" id=\"adBtn\" type=\"button\">Ver anuncio</button>" +
+    "<p id=\"progress\">Progreso: 0/5 anuncios</p>" +
+    "<div class=\"dots\"><span class=\"dot\"></span><span class=\"dot\"></span><span class=\"dot\"></span><span class=\"dot\"></span><span class=\"dot\"></span></div>" +
+    "<button class=\"btn\" id=\"adBtn\" type=\"button\">Ver anuncio 1 de 5</button>" +
     "<div id=\"count\"></div>" +
     "<div class=\"bar\" id=\"bar\"><i id=\"barFill\"></i></div>" +
     "<p id=\"status\"></p>" +
@@ -2162,7 +2270,7 @@ function generarKeyPage() {
     "<input id=\"keyBox\" readonly value=\"\">" +
     "<button class=\"btn ghost\" id=\"copyBtn\" type=\"button\">Copiar key</button>" +
     "</div>" +
-    "<p class=\"note\">Una key activa por cuenta: cuando venza tu key de 7 horas podrás generar otra viendo un anuncio.</p>",
+    "<p class=\"note\">Una sola vez por persona: tu key gratis de 7 horas se genera una única vez.</p>",
     GENERAR_KEY_SCRIPT);
 }
 
@@ -2613,8 +2721,9 @@ async function hubHandler(req, res, p, searchParams) {
     return true;
   }
   if (req.method === "POST" &&
-      (p === "/hub/web-key/start" || p === "/hub/web-key/generate")) {
-    if (rateLimited("webkey:" + ip, 10)) {
+      (p === "/hub/web-key/start" || p === "/hub/web-key/step" ||
+       p === "/hub/web-key/generate")) {
+    if (rateLimited("webkey:" + ip, 30)) {
       sendJson(res, 429, { ok: false, error: "rate_limited", message: "Vas muy rápido, espera un minuto." });
       return true;
     }
@@ -2627,7 +2736,9 @@ async function hubHandler(req, res, p, searchParams) {
     }
     const { code, body } = p.endsWith("/start")
       ? await handleWebKeyStart(payload || {}, ip)
-      : await handleWebKeyGenerate(payload || {});
+      : p.endsWith("/step")
+        ? await handleWebKeyStep(payload || {})
+        : await handleWebKeyGenerate(payload || {});
     sendJson(res, code, body);
     return true;
   }
@@ -2681,4 +2792,4 @@ async function hubHandler(req, res, p, searchParams) {
   return true;
 }
 
-module.exports = { hubHandler, handleCatalog, handlePublish, handleSession, handleAccess, handleLike, handleCommentsList, handleCommentCreate, handleCommentDelete, handleAdminCatalogUpdate, handleAnnouncements, handleAdminAnnouncementsSave, handleFreeKey, handleWebKeyStart, handleWebKeyGenerate, handleAdminAdConfigSave, readAdConfig, homePage, generarKeyPage, decodePhoto, tokenOk, tokenData, SEED, CATEGORIES };
+module.exports = { hubHandler, handleCatalog, handlePublish, handleSession, handleAccess, handleLike, handleCommentsList, handleCommentCreate, handleCommentDelete, handleAdminCatalogUpdate, handleAnnouncements, handleAdminAnnouncementsSave, handleFreeKey, handleWebKeyStart, handleWebKeyStep, handleWebKeyGenerate, handleAdminAdConfigSave, readAdConfig, homePage, generarKeyPage, decodePhoto, tokenOk, tokenData, SEED, CATEGORIES };
