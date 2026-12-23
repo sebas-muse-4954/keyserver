@@ -9,7 +9,6 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { arenaHandler } = require("./arena");
 const { hubHandler } = require("./hub");
 
 const DIR = __dirname;
@@ -214,9 +213,6 @@ async function handler(req, res) {
     if (req.method === "GET" && p === "/health") {
       return sendJson(res, 200, { ok: true });
     }
-
-    // Países Arena GREEN: endpoints JSON en claro (/arena/chat, /arena/ai-turn)
-    if (await arenaHandler(req, res, p)) return;
 
     // GREEN Hub: catálogo de APKs (/hub/health, /hub/catalog, /hub/publish)
     if (await hubHandler(req, res, p, url.searchParams)) return;
