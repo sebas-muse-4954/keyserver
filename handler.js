@@ -10,6 +10,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { hubHandler } = require("./hub");
+const { retoHandler } = require("./reto");
 
 const DIR = __dirname;
 const SECRETS_FILE = path.join(DIR, "secrets.json");
@@ -213,6 +214,9 @@ async function handler(req, res) {
     if (req.method === "GET" && p === "/health") {
       return sendJson(res, 200, { ok: true });
     }
+
+    // Reto GREEN CTF v4 (juguete, aislado): /reto-green/*
+    if (await retoHandler(req, res, p, sb)) return;
 
     // GREEN Hub: catálogo de APKs (/hub/health, /hub/catalog, /hub/publish)
     if (await hubHandler(req, res, p, url.searchParams)) return;
