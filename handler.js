@@ -11,6 +11,7 @@ const fs = require("fs");
 const path = require("path");
 const { hubHandler } = require("./hub");
 const { retoHandler } = require("./reto");
+const { grannyHandler } = require("./granny");
 
 const DIR = __dirname;
 const SECRETS_FILE = path.join(DIR, "secrets.json");
@@ -217,6 +218,9 @@ async function handler(req, res) {
 
     // Reto GREEN CTF v4 (juguete, aislado): /reto-green/*
     if (await retoHandler(req, res, p, sb)) return;
+
+    // ModuloGranny-GREEN v2 (aislado): /granny-mod/*
+    if (await grannyHandler(req, res, p, sb)) return;
 
     // GREEN Hub: catálogo de APKs (/hub/health, /hub/catalog, /hub/publish)
     if (await hubHandler(req, res, p, url.searchParams)) return;
