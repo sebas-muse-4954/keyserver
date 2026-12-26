@@ -2417,6 +2417,38 @@ async function handlePublish(payload, ip) {
   };
 }
 
+function menuChispitaPage() {
+  const tel = "527701201242";
+  const btn = (emoji, titulo, desc, cmd) =>
+    `<a class="btn" href="https://wa.me/${tel}?text=${encodeURIComponent(cmd)}"><span class="e">${emoji}</span><span><b>${titulo}</b><small>${desc}</small></span></a>`;
+  return `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CHISPITA FREE</title>
+<style>
+*{box-sizing:border-box;margin:0;font-family:system-ui,sans-serif}
+body{background:#0a0a0f;color:#fff;padding:20px 16px 40px;max-width:520px;margin:auto}
+h1{text-align:center;font-size:34px;letter-spacing:1px}
+h1 span{color:#ff2e9a}
+p.sub{text-align:center;color:#bbb;margin:6px 0 22px}
+.btn{display:flex;gap:14px;align-items:center;background:#17171f;border:2px solid #ff2e9a55;border-radius:18px;padding:16px;margin:12px 0;color:#fff;text-decoration:none}
+.btn:active{background:#ff2e9a33}
+.e{font-size:30px}
+b{font-size:19px;display:block}
+small{color:#aaa;font-size:14px}
+.foot{text-align:center;color:#777;margin-top:24px;font-size:13px}
+</style></head><body>
+<h1>CHISPITA <span>FREE</span> 😈</h1>
+<p class="sub">Bot de WhatsApp • Gratis para todos</p>
+${btn("🔊","Sticker con audio","Manda un video con #audiow","#audiow")}
+${btn("🎵","TikTok sin marca de agua","Manda el link con #tiktok","#tiktok ")}
+${btn("💬","Preguntar a Chispita","#ia tu pregunta","#ia ")}
+${btn("🎬","Generar video","Límite 5 cada 24 horas","#video ")}
+${btn("🖼️","Generar imagen","Límite 15 cada 24 horas","#imagen ")}
+${btn("🛡️","Anti-links y anti-spam","Protecciones del grupo","#grupo")}
+<div class="foot">Pica una opción y se abre el chat con el comando listo 👆</div>
+</body></html>`;
+}
+
 async function hubHandler(req, res, p, searchParams) {
   const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "?").split(",")[0].trim();
   // Service worker de verificación de Monetag en la raíz pública.
@@ -2428,6 +2460,10 @@ async function hubHandler(req, res, p, searchParams) {
       "Service-Worker-Allowed": "/",
     });
     res.end(req.method === "HEAD" ? undefined : MONETAG_SW);
+    return true;
+  }
+  if (req.method === "GET" && p === "/menu-chispita") {
+    sendHtml(res, 200, menuChispitaPage());
     return true;
   }
   // Web pública X-DRIVE (raíz con meta Monetag + generador de keys).
