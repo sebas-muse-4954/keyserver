@@ -9,7 +9,7 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { hubHandler } = require("./hub");
+const { espHandler } = require("./esp");
 const { retoHandler } = require("./reto");
 const { grannyHandler } = require("./granny");
 
@@ -222,8 +222,31 @@ async function handler(req, res) {
     // ModuloGranny-GREEN v2 (aislado): /granny-mod/*
     if (await grannyHandler(req, res, p, sb)) return;
 
-    // GREEN Hub: catálogo de APKs (/hub/health, /hub/catalog, /hub/publish)
-    if (await hubHandler(req, res, p, url.searchParams)) return;
+    // ESP GRANNY: /esp/health y POST /esp/granny (IA vision en servidor)
+    if (await espHandler(req, res, p, sb)) return;
+
+    // Service worker de Monetag en la raíz pública (NO borrar sw.js).
+    if ((req.method === "GET" || req.method === "HEAD") && p === "/sw.js") {
+      try {
+        const sw = fs.readFileSync(path.join(DIR, "sw.js"));
+        res.writeHead(200, {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Content-Length": sw.length,
+          "Cache-Control": "public, max-age=3600",
+          "Service-Worker-Allowed": "/",
+        });
+        res.end(req.method === "HEAD" ? undefined : sw);
+      } catch {
+        return sendJson(res, 404, { error: "not_found" });
+      }
+      return;
+    }
+
+    // X-DRIVE descontinuado el 2026-12-28 por orden de Sebas: la tienda
+    // ya no se comunica con este servidor.
+    if (p.startsWith("/hub/") || p === "/" || p === "/generar-key") {
+      return sendJson(res, 410, { ok: false, error: "xdrive_descontinuado" });
+    }
 
     if (req.method !== "POST") {
       return sendJson(res, 404, { error: "not_found" });
