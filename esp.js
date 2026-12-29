@@ -48,7 +48,7 @@ async function groqKeys(sb) {
   return keys;
 }
 
-async function preguntarGroq(sb, imageB64) {
+async function preguntarGroq(sb, imageB64, mode) {
   const keys = await groqKeys(sb);
   if (!keys.length) throw new Error("sin_keys");
   const body = {
@@ -58,7 +58,9 @@ async function preguntarGroq(sb, imageB64) {
     messages: [{
       role: "user",
       content: [
-        { type: "text", text: "This is a screenshot from the horror game Granny. Find Granny, the old woman enemy character, if she is visible. Reply ONLY with JSON: {\"found\":true,\"x\":500,\"y\":500} where x and y are her center in 0-1000 coordinates. If she is not visible reply {\"found\":false}. No other text." },
+        { type: "text", text: mode === "arena"
+          ? "This is a screenshot from a game. Find the main enemy character, monster or opponent figure visible on screen, not the player HUD, buttons or scenery. Reply ONLY with JSON: {\"found\":true,\"x\":500,\"y\":500} where x and y are its center in 0-1000 coordinates. If no enemy figure is visible reply {\"found\":false}. No other text."
+          : "This is a screenshot from the horror game Granny. Find Granny, the old woman enemy character, if she is visible. Reply ONLY with JSON: {\"found\":true,\"x\":500,\"y\":500} where x and y are her center in 0-1000 coordinates. If she is not visible reply {\"found\":false}. No other text." },
         { type: "image_url", image_url: { url: "data:image/jpeg;base64," + imageB64 } },
       ],
     }],
@@ -116,7 +118,7 @@ async function espHandler(req, res, p, sb) {
     return true;
   }
   try {
-    sendJson(res, 200, await preguntarGroq(sb, image));
+    sendJson(res, 200, await preguntarGroq(sb, image, payload && payload.mode === "arena" ? "arena" : "granny"));
   } catch {
     sendJson(res, 502, { ok: false, error: "ia_no_respondio" });
   }
