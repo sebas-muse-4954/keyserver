@@ -98,8 +98,8 @@ async function preguntarGemini(sb, imageB64, mode) {
   const key = await geminiKey(sb);
   if (!key) return null;
   const prompt = mode === "arena"
-    ? "Detect the enemy character figure in this game screenshot. It may be a person, monster, opponent or character, even if small or far. Ignore HUD, buttons, grid lines, scenery, and especially the player own character, hands, weapon and avatar portrait. The enemy is a different character standing in the game world. Reply ONLY JSON {\"found\":true,\"box_2d\":[ymin,xmin,ymax,xmax],\"points\":{\"head\":[x,y],\"neck\":[x,y],\"shoulder_l\":[x,y],\"shoulder_r\":[x,y],\"elbow_l\":[x,y],\"elbow_r\":[x,y],\"hand_l\":[x,y],\"hand_r\":[x,y],\"hip_l\":[x,y],\"hip_r\":[x,y],\"knee_l\":[x,y],\"knee_r\":[x,y],\"foot_l\":[x,y],\"foot_r\":[x,y]}} with all coordinates normalized 0-1000, estimating body joints even if partly hidden, or {\"found\":false} if none."
-    : "Detect Granny, the old woman enemy character figure, in this game screenshot, even if small or far. Ignore HUD, buttons and grid lines. Reply ONLY JSON {\"found\":true,\"box_2d\":[ymin,xmin,ymax,xmax],\"points\":{\"head\":[x,y],\"neck\":[x,y],\"shoulder_l\":[x,y],\"shoulder_r\":[x,y],\"elbow_l\":[x,y],\"elbow_r\":[x,y],\"hand_l\":[x,y],\"hand_r\":[x,y],\"hip_l\":[x,y],\"hip_r\":[x,y],\"knee_l\":[x,y],\"knee_r\":[x,y],\"foot_l\":[x,y],\"foot_r\":[x,y]}} with all coordinates normalized 0-1000, estimating body joints even if partly hidden, or {\"found\":false} if she is not visible.";
+    ? "Find the enemy character head in this game screenshot. Ignore the player own character, hands, weapon, avatar, HUD and buttons. Reply ONLY JSON {\"found\":true,\"head\":[x,y]} center of the head normalized 0-1000, or {\"found\":false}."
+    : "Find Granny head in this game screenshot. Reply ONLY JSON {\"found\":true,\"head\":[x,y]} center of her head normalized 0-1000, or {\"found\":false}.";
   const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent", {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-goog-api-key": key },
@@ -111,9 +111,10 @@ async function preguntarGemini(sb, imageB64, mode) {
   const s = txt.indexOf("{"), e = txt.lastIndexOf("}");
   if (s < 0 || e <= s) throw new Error("gemini_sin_json");
   const r = JSON.parse(txt.slice(s, e + 1));
-  if (r.found && Array.isArray(r.box_2d) && r.box_2d.length === 4) {
-    const [ymin, xmin, ymax, xmax] = r.box_2d.map((n) => Math.max(0, Math.min(1000, Math.round(Number(n) || 0))));
-    return { ok: true, found: true, x: Math.round((xmin + xmax) / 2), y: Math.round((ymin + ymax) / 2), box: [ymin, xmin, ymax, xmax], points: r.points || null, ia: "gemini" };
+  if (r.found && Array.isArray(r.head) && r.head.length === 2) {
+    const hx = Math.max(0, Math.min(1000, Math.round(Number(r.head[0]) || 500)));
+    const hy = Math.max(0, Math.min(1000, Math.round(Number(r.head[1]) || 500)));
+    return { ok: true, found: true, x: hx, y: hy, head: [hx, hy], ia: "gemini" };
   }
   return { ok: true, found: false, ia: "gemini" };
 }
