@@ -59,8 +59,8 @@ async function preguntarGroq(sb, imageB64, mode) {
       role: "user",
       content: [
         { type: "text", text: mode === "arena"
-          ? "This is a screenshot from a game. Find the main enemy character, monster or opponent figure visible on screen, not the player HUD, buttons or scenery. Reply ONLY with JSON: {\"found\":true,\"x\":500,\"y\":500} where x and y are its center in 0-1000 coordinates. If no enemy figure is visible reply {\"found\":false}. No other text."
-          : "This is a screenshot from the horror game Granny. Find Granny, the old woman enemy character, if she is visible. Reply ONLY with JSON: {\"found\":true,\"x\":500,\"y\":500} where x and y are her center in 0-1000 coordinates. If she is not visible reply {\"found\":false}. No other text." },
+          ? "This is a screenshot from a game. Find the main enemy character, monster or opponent figure visible on screen, even if small or far away. Look carefully at the whole image. Ignore the yellow grid lines and numbers, the player HUD, buttons and scenery. Use the yellow grid numbers to locate it precisely: vertical lines are x, horizontal lines are y, both 0-1000. Reply ONLY with JSON: {\"found\":true,\"x\":500,\"y\":500} where x and y are its center in 0-1000 coordinates. If no enemy figure is visible reply {\"found\":false}. No other text."
+          : "This is a screenshot from the horror game Granny. Find Granny, the old woman enemy character, if she is visible, even if small or far away. Ignore the yellow grid lines and numbers. Use the yellow grid numbers to locate her precisely: vertical lines are x, horizontal lines are y, both 0-1000. Reply ONLY with JSON: {\"found\":true,\"x\":500,\"y\":500} where x and y are her center in 0-1000 coordinates. If she is not visible reply {\"found\":false}. No other text." },
         { type: "image_url", image_url: { url: "data:image/jpeg;base64," + imageB64 } },
       ],
     }],
