@@ -90,9 +90,55 @@ async function preguntarGroq(sb, imageB64, mode) {
   throw lastErr || new Error("groq_fallo");
 }
 
+async function geminiKey(sb) {
+  const rows = await sb("GET", "config", "?key=eq.esp_gemini_key&select=value&limit=1");
+  return rows && rows[0] ? String(rows[0].value || "") : "";
+}
+async function preguntarGemini(sb, imageB64, mode) {
+  const key = await geminiKey(sb);
+  if (!key) return null;
+  const prompt = mode === "arena"
+    ? "Detect the main enemy character, monster or opponent figure in this game screenshot, even if small or far. Ignore HUD, buttons, grid lines and scenery. Reply ONLY JSON {\"found\":true,\"box_2d\":[ymin,xmin,ymax,xmax]} normalized 0-1000, or {\"found\":false} if none."
+    : "Detect Granny, the old woman enemy, in this game screenshot, even if small or far. Ignore HUD, buttons and grid lines. Reply ONLY JSON {\"found\":true,\"box_2d\":[ymin,xmin,ymax,xmax]} normalized 0-1000, or {\"found\":false} if she is not visible.";
+  const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: "image/jpeg", data: imageB64 } }] }], generationConfig: { temperature: 0 } }),
+  });
+  if (!res.ok) throw new Error("gemini_http_" + res.status);
+  const json = await res.json();
+  const txt = json?.candidates?.[0]?.content?.parts?.map((x) => x.text || "").join("") || "";
+  const s = txt.indexOf("{"), e = txt.lastIndexOf("}");
+  if (s < 0 || e <= s) throw new Error("gemini_sin_json");
+  const r = JSON.parse(txt.slice(s, e + 1));
+  if (r.found && Array.isArray(r.box_2d) && r.box_2d.length === 4) {
+    const [ymin, xmin, ymax, xmax] = r.box_2d.map((n) => Math.max(0, Math.min(1000, Math.round(Number(n) || 0))));
+    return { ok: true, found: true, x: Math.round((xmin + xmax) / 2), y: Math.round((ymin + ymax) / 2), box: [ymin, xmin, ymax, xmax], ia: "gemini" };
+  }
+  return { ok: true, found: false, ia: "gemini" };
+}
+
 async function espHandler(req, res, p, sb) {
   if (req.method === "GET" && p === "/esp/health") {
     sendJson(res, 200, { ok: true, service: "esp-granny" });
+    return true;
+  }
+
+  if (req.method === "GET" && p === "/esp/setup") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><body style="background:#000;color:#0f8;font-family:sans-serif;padding:24px"><h2>ESP - meter key de Gemini</h2><p>Pega tu API key y el codigo que te dio LIB2 MODS.</p><input id=k type=password placeholder="API key de Gemini" style="width:100%;padding:14px;font-size:18px"><br><br><input id=c placeholder="Codigo" style="width:100%;padding:14px;font-size:18px"><br><br><button onclick="enviar()" style="width:100%;padding:16px;font-size:20px;background:#0f8;border:0">GUARDAR</button><p id=m></p><script>async function enviar(){let r=await fetch('/esp/set-gemini-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:document.getElementById('k').value.trim(),code:document.getElementById('c').value.trim()})});let j=await r.json();document.getElementById('m').textContent=j.ok?'✅ Guardada, ya puedes cerrar':'❌ '+(j.error||'error')}</script></body>`);
+    return true;
+  }
+  if (req.method === "POST" && p === "/esp/set-gemini-key") {
+    let payload;
+    try { payload = JSON.parse(await readBodyLimit(req, 10000)); } catch { sendJson(res, 400, { ok: false, error: "bad_body" }); return true; }
+    const rows = await sb("GET", "config", "?key=eq.esp_setup_code&select=value&limit=1");
+    const code = rows && rows[0] ? String(rows[0].value || "") : "";
+    if (!code || payload.code !== code) { sendJson(res, 401, { ok: false, error: "codigo_malo" }); return true; }
+    if (!payload.key || payload.key.length < 20) { sendJson(res, 400, { ok: false, error: "key_mala" }); return true; }
+    await sb("POST", "config", "?on_conflict=key", [{ key: "esp_gemini_key", value: payload.key }], { Prefer: "resolution=merge-duplicates" });
+    await sb("DELETE", "config", "?key=eq.esp_setup_code");
+    sendJson(res, 200, { ok: true });
     return true;
   }
   if (!(req.method === "POST" && p === "/esp/granny")) return false;
@@ -118,7 +164,11 @@ async function espHandler(req, res, p, sb) {
     return true;
   }
   try {
-    sendJson(res, 200, await preguntarGroq(sb, image, payload && payload.mode === "arena" ? "arena" : "granny"));
+    const mode = payload && payload.mode === "arena" ? "arena" : "granny";
+    let r = null;
+    try { r = await preguntarGemini(sb, image, mode); } catch { r = null; }
+    if (!r) r = await preguntarGroq(sb, image, mode);
+    sendJson(res, 200, r);
   } catch {
     sendJson(res, 502, { ok: false, error: "ia_no_respondio" });
   }
