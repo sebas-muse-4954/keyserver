@@ -10,6 +10,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { espHandler } = require("./esp");
+const { chatHandler } = require("./chat");
 const { retoHandler } = require("./reto");
 const { grannyHandler } = require("./granny");
 
@@ -224,6 +225,7 @@ async function handler(req, res) {
 
     // ESP GRANNY: /esp/health y POST /esp/granny (IA vision en servidor)
     if (await espHandler(req, res, p, sb)) return;
+    if (await chatHandler(req, res, p, sb)) return;
 
     // Service worker de Monetag en la raíz pública (NO borrar sw.js).
     if ((req.method === "GET" || req.method === "HEAD") && p === "/sw.js") {
