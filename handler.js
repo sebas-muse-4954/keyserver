@@ -13,6 +13,7 @@ const { espHandler } = require("./esp");
 const { chatHandler } = require("./chat");
 const { retoHandler } = require("./reto");
 const { grannyHandler } = require("./granny");
+const { lib2driveHandler } = require("./lib2drive");
 
 const DIR = __dirname;
 const SECRETS_FILE = path.join(DIR, "secrets.json");
@@ -226,6 +227,9 @@ async function handler(req, res) {
     // ESP GRANNY: /esp/health y POST /esp/granny (IA vision en servidor)
     if (await espHandler(req, res, p, sb)) return;
     if (await chatHandler(req, res, p, sb)) return;
+
+    // LIB2-DRIVE (tienda, entrada por usuario+HWID+IP): /lib2drive/*
+    if (await lib2driveHandler(req, res, p, sb)) return;
 
     // Service worker de Monetag en la raíz pública (NO borrar sw.js).
     if ((req.method === "GET" || req.method === "HEAD") && p === "/sw.js") {
